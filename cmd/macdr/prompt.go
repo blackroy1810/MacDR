@@ -6,17 +6,12 @@ import (
 	"io"
 	"os"
 	"strings"
+
+	"macdr/internal/tui"
 )
 
 func isTerminal(f *os.File) bool {
-	if f == nil {
-		return false
-	}
-	fi, err := f.Stat()
-	if err != nil {
-		return false
-	}
-	return (fi.Mode() & os.ModeCharDevice) != 0
+	return tui.IsTTY(f)
 }
 
 // promptConfirm reads a y/N response from stdin while prompting on stderr.

@@ -7,7 +7,12 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"macdr/internal/clean"
 	"macdr/internal/config"
+	"macdr/internal/doctor"
+	"macdr/internal/tui"
+	"macdr/internal/ui"
+	"macdr/internal/uninstall"
 )
 
 type globalFlags struct {
@@ -31,9 +36,74 @@ func newRootCmd() *cobra.Command {
 		Use:           "macdr",
 		Aliases:       []string{"mdr"},
 		Short:         "macdr (mdr) — Personal macOS workstation maintenance & baseline doctor",
-		Long:          "macdr (symlink alias: mdr) audits APFS storage, enforces a 6-domain workstation baseline, and runs safe tiered cleanups with a strict Safety Gate.",
+		Long:          "macdr (symlink alias: mdr) audits APFS storage, enforces a 6-domain workstation baseline, runs safe tiered cleanups, and performs 5-signal clean app uninstalls.",
 		SilenceErrors: true,
 		SilenceUsage:  true,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if !tui.IsTTY(os.Stdin) || !tui.IsTTY(os.Stdout) || gf.jsonOutput {
+				return cmd.Help()
+			}
+			action, err := tui.RunMainMenu(gf.dryRun)
+			if err != nil {
+				return err
+			}
+			if action == tui.ActionQuit {
+				return nil
+			}
+			cfg, err := loadConfigForMenu(gf)
+			if err != nil {
+				return err
+			}
+			ctx := cmd.Context()
+			switch action {
+			case tui.ActionDoctor:
+				rep := doctor.Run(ctx, doctor.Options{Config: cfg})
+				ui.RenderDoctor(os.Stdout, rep)
+				return nil
+			case tui.ActionSpace:
+				return runSpaceWorkflow(ctx, gf, cfg, "", 20, true)
+			case tui.ActionClean:
+				preview, cerr := clean.Run(ctx, clean.Options{
+					DryRun: true,
+					Config: cfg,
+				})
+				if cerr != nil {
+					return cerr
+				}
+				ui.RenderClean(os.Stdout, preview, true)
+				if gf.dryRun {
+					return nil
+				}
+				if !promptConfirm(os.Stdin, os.Stderr, "Proceed with live cleanup (Tier 1 & Tier 2)?") {
+					fmt.Fprintln(os.Stdout, "Canceled. No files were removed.")
+					return nil
+				}
+				live, cerr := clean.Run(ctx, clean.Options{
+					DryRun: false,
+					Config: cfg,
+					ConfirmFn: func(p string) bool {
+						return promptConfirm(os.Stdin, os.Stderr, p)
+					},
+				})
+				if cerr != nil {
+					return cerr
+				}
+				ui.RenderClean(os.Stdout, live, false)
+				return nil
+			case tui.ActionUninstall:
+				return runUninstallFlow(ctx, gf, uninstall.Options{
+					DryRun: gf.dryRun,
+					Config: cfg,
+				}, "", false)
+			case tui.ActionOrphans:
+				return runOrphansFlow(ctx, gf, uninstall.Options{
+					DryRun: gf.dryRun,
+					Config: cfg,
+				}, false)
+			default:
+				return nil
+			}
+		},
 	}
 
 	root.PersistentFlags().BoolVar(&gf.dryRun, "dry-run", false, "preview all actions with strictly zero mutations")
@@ -44,8 +114,8 @@ func newRootCmd() *cobra.Command {
 		newSpaceCmd(gf),
 		newDoctorCmd(gf),
 		newCleanCmd(gf),
-		newConfigCmd(gf),
 		newUninstallCmd(gf),
+		newConfigCmd(gf),
 		newVersionCmd(gf),
 	)
 	return root

@@ -1,0 +1,869 @@
+package uninstall
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+
+	"macdr/internal/macos"
+	"macdr/internal/safety"
+)
+
+// ListInstalledApps discovers applications in opts.AppDirs and measures each bundle's allocated bytes concurrently.
+func ListInstalledApps(ctx context.Context, opts Options) []macos.AppBundle {
+	o := opts.withDefaults()
+	apps := macos.DiscoverApps(ctx, o.Runner, o.AppDirs, false)
+	if len(apps) == 0 {
+		return nil
+	}
+
+	workers := boundedWorkers(len(apps))
+	type job struct {
+		idx  int
+		path string
+	}
+	ch := make(chan job, len(apps))
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := range ch {
+				select {
+				case <-ctx.Done():
+					return
+				default:
+				}
+				sz, _ := safety.PathSizeBytes(j.path)
+				apps[j.idx].Bytes = sz
+			}
+		}()
+	}
+	for i, a := range apps {
+		ch <- job{idx: i, path: a.Path}
+	}
+	close(ch)
+	wg.Wait()
+	return apps
+}
+
+// PlanApp builds a 5-signal uninstallation plan for the application matching query.
+func PlanApp(ctx context.Context, opts Options, query string) (Plan, error) {
+	o := opts.withDefaults()
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return Plan{}, fmt.Errorf("empty app query")
+	}
+
+	// Reject explicit SIP system app paths up front.
+	expandedQ := expandWithHome(o.HomeDir, q)
+	if strings.HasPrefix(expandedQ, "/System/Applications") || strings.HasPrefix(expandedQ, "/System/Library") {
+		return Plan{}, fmt.Errorf("refusing to uninstall SIP-protected Apple system app: %s", expandedQ)
+	}
+
+	apps := macos.DiscoverApps(ctx, o.Runner, o.AppDirs, false)
+	target, err := resolveTargetApp(ctx, o, apps, q)
+	if err != nil {
+		return Plan{}, err
+	}
+	if target.IsSystem || strings.HasPrefix(target.Path, "/System/") {
+		return Plan{}, fmt.Errorf("refusing to uninstall SIP-protected Apple system app: %s", target.Path)
+	}
+
+	plan := Plan{App: target}
+
+	// Collect shared_guards locks up front (Signal 5) so we enforce them before adding system/pkg artifacts too.
+	sharedProtectedPaths := make(map[string]bool)
+	for _, g := range o.Config.SharedGuards {
+		if !guardMatchesTarget(g.TargetApp, target) {
+			continue
+		}
+		whenPath := expandWithHome(o.HomeDir, g.WhenAppInstalled)
+		if whenPath == "" {
+			continue
+		}
+		if _, statErr := os.Stat(whenPath); statErr != nil {
+			continue
+		}
+		for _, pp := range g.ProtectedPaths {
+			exp := expandWithHome(o.HomeDir, pp)
+			if exp == "" {
+				continue
+			}
+			sharedProtectedPaths[exp] = true
+			plan.Protected = append(plan.Protected, ProtectedItem{
+				Path:        exp,
+				GuardSource: "shared_guard",
+				Reason:      g.Reason,
+			})
+		}
+	}
+
+	var protectedList []string
+	for p := range sharedProtectedPaths {
+		protectedList = append(protectedList, p)
+	}
+	sort.Strings(protectedList)
+
+	artifactsByPath := make(map[string]Artifact)
+	addArtifact := func(art Artifact) {
+		clean := filepath.Clean(art.Path)
+		art.Path = clean
+		if _, exists := artifactsByPath[clean]; exists {
+			return
+		}
+		// Never add any artifact that equals, lies inside, or is a parent directory containing a protected path.
+		for _, prot := range protectedList {
+			if clean == prot || isSubpath(clean, prot) {
+				return
+			}
+			if isSubpath(prot, clean) {
+				return
+			}
+		}
+		artifactsByPath[clean] = art
+	}
+
+	// Signal 3a: Homebrew Cask lookup.
+	if caskMap, cerr := macos.QueryBrewCaskAppMap(ctx, o.Runner); cerr == nil {
+		baseKey := strings.ToLower(filepath.Base(target.Path))
+		if tok, ok := caskMap[baseKey]; ok {
+			plan.BrewCaskToken = tok
+		}
+	}
+
+	// Signal 1: .app bundle + Info.plist evidence in ~/Library and <SystemLibraryDir>.
+	appReason := "application bundle"
+	if plan.BrewCaskToken != "" {
+		appReason = fmt.Sprintf("managed by brew cask %s", plan.BrewCaskToken)
+	}
+	addArtifact(Artifact{
+		Path:     target.Path,
+		Kind:     "app",
+		Domain:   appDomain(target.Path, o.HomeDir),
+		Mode:     safety.ModeTrash,
+		Selected: true,
+		Reason:   appReason,
+	})
+
+	matchNames := candidateAppNames(target)
+	bid := strings.TrimSpace(target.BundleID)
+	userLib := filepath.Join(o.HomeDir, "Library")
+
+	if o.HomeDir != "" {
+		// Directories accepting BundleID and safe AppName matches.
+		nameAndIDDirs := []struct {
+			rel  string
+			kind string
+			mode safety.DeleteMode
+		}{
+			{"Application Support", "support", safety.ModeTrash},
+			{"Caches", "cache", safety.ModeDirect},
+			{"Logs", "logs", safety.ModeDirect},
+		}
+		for _, spec := range nameAndIDDirs {
+			base := filepath.Join(userLib, spec.rel)
+			if bid != "" {
+				tryAddExisting(base, bid, spec.kind, "user", spec.mode, false, "BundleID match", addArtifact)
+				if spec.rel == "Caches" {
+					addGlobMatches(filepath.Join(base, bid+".*"), spec.kind, "user", spec.mode, false, "BundleID helper cache", addArtifact)
+				}
+			}
+			for _, nm := range matchNames {
+				tryAddExisting(base, nm, spec.kind, "user", spec.mode, false, "AppName match", addArtifact)
+			}
+		}
+
+		// Directories accepting exact BundleID only.
+		if bid != "" {
+			idOnlyDirs := []struct {
+				rel  string
+				kind string
+				mode safety.DeleteMode
+			}{
+				{"Containers", "container", safety.ModeTrash},
+				{"HTTPStorages", "http_storage", safety.ModeDirect},
+				{"WebKit", "webkit", safety.ModeDirect},
+				{"Application Scripts", "scripts", safety.ModeTrash},
+			}
+			for _, spec := range idOnlyDirs {
+				base := filepath.Join(userLib, spec.rel)
+				tryAddExisting(base, bid, spec.kind, "user", spec.mode, false, "BundleID match", addArtifact)
+			}
+
+			tryAddExisting(filepath.Join(userLib, "Saved Application State"), bid+".savedState", "saved_state", "user", safety.ModeDirect, false, "BundleID match", addArtifact)
+			tryAddExisting(filepath.Join(userLib, "HTTPStorages"), bid+".binarycookies", "http_storage", "user", safety.ModeDirect, false, "BundleID match", addArtifact)
+			tryAddExisting(filepath.Join(userLib, "Cookies"), bid+".binarycookies", "cookies", "user", safety.ModeDirect, false, "BundleID match", addArtifact)
+
+			// Preferences: exact + glob BundleID.*.plist + ByHost.
+			prefsDir := filepath.Join(userLib, "Preferences")
+			tryAddExisting(prefsDir, bid+".plist", "preferences", "user", safety.ModeTrash, false, "BundleID plist", addArtifact)
+			addGlobMatches(filepath.Join(prefsDir, bid+".*.plist"), "preferences", "user", safety.ModeTrash, false, "BundleID helper plist", addArtifact)
+			addGlobMatches(filepath.Join(prefsDir, "ByHost", bid+".*.plist"), "preferences", "user", safety.ModeTrash, false, "BundleID ByHost plist", addArtifact)
+		}
+	}
+
+	// System Application Support (checked against shared_guards via addArtifact).
+	sysAppSup := filepath.Join(o.SystemLibraryDir, "Application Support")
+	sysCandidates := make([]string, 0, len(matchNames)+1)
+	if bid != "" {
+		sysCandidates = append(sysCandidates, bid)
+	}
+	sysCandidates = append(sysCandidates, matchNames...)
+	for _, nm := range sysCandidates {
+		p := filepath.Join(sysAppSup, nm)
+		if _, statErr := os.Lstat(p); statErr != nil {
+			continue
+		}
+		if containsProtectedDescendant(p, protectedList) {
+			// Never delete parent directory; only offer safe direct non-protected siblings.
+			if entries, rerr := os.ReadDir(p); rerr == nil {
+				for _, e := range entries {
+					child := filepath.Join(p, e.Name())
+					addArtifact(Artifact{
+						Path:         child,
+						Kind:         "support",
+						Domain:       "system",
+						Mode:         safety.ModeTrash,
+						Selected:     true,
+						RequiresSudo: true,
+						Reason:       "system app support (protected siblings excluded)",
+					})
+				}
+			}
+			continue
+		}
+		addArtifact(Artifact{
+			Path:         p,
+			Kind:         "support",
+			Domain:       "system",
+			Mode:         safety.ModeTrash,
+			Selected:     true,
+			RequiresSudo: true,
+			Reason:       "system app support",
+		})
+	}
+
+	// Signal 2: codesign TeamID reference counting for Group Containers.
+	teamID := macos.QueryCodesignTeamID(ctx, o.Runner, target.Path)
+	target.TeamID = teamID
+	plan.App.TeamID = teamID
+	plan.TeamID = teamID
+	if teamID != "" && o.HomeDir != "" {
+		gcMatches, _ := filepath.Glob(filepath.Join(o.HomeDir, "Library", "Group Containers", teamID+".*"))
+		sort.Strings(gcMatches)
+		if len(gcMatches) > 0 {
+			siblings := findTeamIDSiblings(ctx, o.Runner, apps, target.Path, teamID)
+			plan.TeamSiblings = siblings
+			if len(siblings) > 0 {
+				reason := fmt.Sprintf("shared Group Container protected (TeamID %s used by: %s)", teamID, strings.Join(siblings, ", "))
+				for _, gc := range gcMatches {
+					plan.Protected = append(plan.Protected, ProtectedItem{
+						Path:        filepath.Clean(gc),
+						GuardSource: "team_id_sibling",
+						Reason:      reason,
+					})
+				}
+			} else {
+				for _, gc := range gcMatches {
+					addArtifact(Artifact{
+						Path:     gc,
+						Kind:     "group_container",
+						Domain:   "user",
+						Mode:     safety.ModeTrash,
+						Selected: true,
+						Reason:   fmt.Sprintf("TeamID %s Group Container (refcount=1)", teamID),
+					})
+				}
+			}
+		}
+	}
+
+	// Signal 3b: pkgutil receipts.
+	if bid != "" {
+		gate := o.makeGate(true, protectedList)
+		if receipts, rerr := macos.QueryPkgReceipts(ctx, o.Runner, bid); rerr == nil {
+			for _, rec := range receipts {
+				plan.PkgReceipts = append(plan.PkgReceipts, rec.PackageID)
+				for _, f := range rec.Files {
+					cf := filepath.Clean(f)
+					if cf == target.Path || isSubpath(cf, target.Path) {
+						continue
+					}
+					if _, statErr := os.Lstat(cf); statErr != nil {
+						continue
+					}
+					if _, verr := gate.ValidatePath(cf); verr != nil {
+						continue
+					}
+					addArtifact(Artifact{
+						Path:         cf,
+						Kind:         "pkg_file",
+						Domain:       appDomain(cf, o.HomeDir),
+						Mode:         safety.ModeTrash,
+						Selected:     true,
+						RequiresSudo: requiresSudo(cf, o.HomeDir),
+						Reason:       fmt.Sprintf("pkgutil receipt %s", rec.PackageID),
+					})
+				}
+			}
+		}
+	}
+
+	// Signal 4: running process, LaunchAgents/LaunchDaemons, dangling CLI symlinks.
+	plan.RunningProcess = isAppRunning(o.ProcessChecker, target)
+
+	if bid != "" {
+		if o.HomeDir != "" {
+			userLA, _ := filepath.Glob(filepath.Join(userLib, "LaunchAgents", "*"+bid+"*.plist"))
+			sort.Strings(userLA)
+			for _, p := range userLA {
+				label := macos.ReadLaunchdLabel(ctx, o.Runner, p)
+				addArtifact(Artifact{
+					Path:         p,
+					Kind:         "launch_agent",
+					Domain:       "user",
+					Mode:         safety.ModeTrash,
+					Selected:     true,
+					Reason:       "user LaunchAgent",
+					LaunchdLabel: label,
+				})
+			}
+		}
+
+		sysLA, _ := filepath.Glob(filepath.Join(o.SystemLibraryDir, "LaunchAgents", "*"+bid+"*.plist"))
+		sort.Strings(sysLA)
+		for _, p := range sysLA {
+			label := macos.ReadLaunchdLabel(ctx, o.Runner, p)
+			addArtifact(Artifact{
+				Path:         p,
+				Kind:         "launch_agent",
+				Domain:       "system",
+				Mode:         safety.ModeTrash,
+				Selected:     true,
+				RequiresSudo: true,
+				Reason:       "system LaunchAgent",
+				LaunchdLabel: label,
+			})
+		}
+
+		sysLD, _ := filepath.Glob(filepath.Join(o.SystemLibraryDir, "LaunchDaemons", "*"+bid+"*.plist"))
+		sort.Strings(sysLD)
+		for _, p := range sysLD {
+			label := macos.ReadLaunchdLabel(ctx, o.Runner, p)
+			addArtifact(Artifact{
+				Path:         p,
+				Kind:         "launch_daemon",
+				Domain:       "system",
+				Mode:         safety.ModeTrash,
+				Selected:     true,
+				RequiresSudo: true,
+				Reason:       "system LaunchDaemon",
+				LaunchdLabel: label,
+			})
+		}
+	}
+
+	for _, sym := range findCLISymlinks(o.BinDirs, target.Path) {
+		addArtifact(Artifact{
+			Path:     sym,
+			Kind:     "cli_symlink",
+			Domain:   appDomain(sym, o.HomeDir),
+			Mode:     safety.ModeDirect,
+			Selected: true,
+			Reason:   "CLI symlink pointing into app bundle",
+		})
+	}
+
+	// Measure artifacts concurrently and sort (.app first, then descending by Bytes).
+	artifacts := make([]Artifact, 0, len(artifactsByPath))
+	for _, a := range artifactsByPath {
+		artifacts = append(artifacts, a)
+	}
+	measureArtifacts(ctx, artifacts)
+
+	var total uint64
+	for _, a := range artifacts {
+		total += a.Bytes
+	}
+	sort.Slice(artifacts, func(i, j int) bool {
+		if (artifacts[i].Kind == "app") != (artifacts[j].Kind == "app") {
+			return artifacts[i].Kind == "app"
+		}
+		if artifacts[i].Bytes != artifacts[j].Bytes {
+			return artifacts[i].Bytes > artifacts[j].Bytes
+		}
+		return artifacts[i].Path < artifacts[j].Path
+	})
+
+	plan.Artifacts = artifacts
+	plan.TotalBytes = total
+	return plan, nil
+}
+
+// ExecutePlan executes (or previews when DryRun=true) the selected artifacts in a Plan.
+func ExecutePlan(ctx context.Context, opts Options, plan Plan, selectedPaths map[string]bool) ExecReport {
+	o := opts.withDefaults()
+	effectiveDryRun := o.DryRun || (o.Gate != nil && o.Gate.DryRun)
+
+	extraBlocked := make([]string, 0, len(plan.Protected))
+	for _, p := range plan.Protected {
+		extraBlocked = append(extraBlocked, p.Path)
+	}
+	gate := o.makeGate(effectiveDryRun, extraBlocked)
+
+	rep := ExecReport{
+		App:       plan.App,
+		DryRun:    effectiveDryRun,
+		Purge:     o.Purge,
+		Protected: plan.Protected,
+	}
+
+	isSelected := func(art Artifact) bool {
+		if selectedPaths != nil {
+			return selectedPaths[art.Path]
+		}
+		return art.Selected
+	}
+
+	// 1. Gracefully quit running app before removing files (live mode only).
+	if plan.RunningProcess {
+		if effectiveDryRun {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("dry-run: would quit running process %q via osascript", plan.App.Name))
+		} else {
+			script := fmt.Sprintf(`tell application %q to quit`, plan.App.Name)
+			if _, err := o.Runner.Run(ctx, "osascript", "-e", script); err != nil {
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf("graceful quit of %q failed: %v", plan.App.Name, err))
+			}
+		}
+	}
+
+	// 2. Bootout selected user LaunchAgents before removing their plists.
+	for _, art := range plan.Artifacts {
+		if !isSelected(art) || art.Kind != "launch_agent" || art.RequiresSudo {
+			continue
+		}
+		domain := macos.FormatLaunchctlDomain()
+		if effectiveDryRun {
+			rep.BootoutActions = append(rep.BootoutActions, fmt.Sprintf("dry_run: launchctl bootout %s %s", domain, art.Path))
+			continue
+		}
+		if _, err := o.Runner.Run(ctx, "launchctl", "bootout", domain, art.Path); err != nil {
+			rep.BootoutActions = append(rep.BootoutActions, fmt.Sprintf("warn: launchctl bootout %s %s (%v)", domain, art.Path, err))
+		} else {
+			rep.BootoutActions = append(rep.BootoutActions, fmt.Sprintf("bootout: %s %s", domain, art.Path))
+		}
+	}
+
+	// 3. Delegate Homebrew Cask removal when applicable.
+	skipAppGate := false
+	var appSelected bool
+	for _, art := range plan.Artifacts {
+		if art.Kind == "app" && isSelected(art) {
+			appSelected = true
+			break
+		}
+	}
+	if plan.BrewCaskToken != "" && appSelected {
+		if effectiveDryRun {
+			rep.BrewAction = fmt.Sprintf("dry_run: brew uninstall --cask %s", plan.BrewCaskToken)
+		} else {
+			res, err := o.Runner.Run(ctx, "brew", "uninstall", "--cask", plan.BrewCaskToken)
+			if err != nil {
+				rep.BrewAction = fmt.Sprintf("error: brew uninstall --cask %s (%v)", plan.BrewCaskToken, err)
+				msg := strings.TrimSpace(res.Stderr)
+				if msg != "" {
+					rep.Warnings = append(rep.Warnings, fmt.Sprintf("brew uninstall failed: %s", msg))
+				} else {
+					rep.Warnings = append(rep.Warnings, fmt.Sprintf("brew uninstall failed: %v", err))
+				}
+				skipAppGate = true
+			} else {
+				rep.BrewAction = "uninstalled"
+				if _, statErr := os.Lstat(plan.App.Path); os.IsNotExist(statErr) {
+					skipAppGate = true
+					for _, art := range plan.Artifacts {
+						if art.Kind == "app" {
+							rep.TotalReclaimedBytes += art.Bytes
+							break
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 4. Execute selected artifacts exclusively through safety.Gate.
+	for _, art := range plan.Artifacts {
+		if !isSelected(art) {
+			continue
+		}
+		if art.Kind == "app" && skipAppGate {
+			continue
+		}
+		if art.RequiresSudo && !effectiveDryRun && os.Geteuid() != 0 {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("skipped privileged item (requires sudo): %s", art.Path))
+			rep.Mutations = append(rep.Mutations, safety.MutationResult{
+				Path:     art.Path,
+				Mode:     effectiveMode(art.Mode, o.Purge),
+				Category: art.Kind,
+				Reason:   art.Reason,
+				Bytes:    art.Bytes,
+				Status:   safety.ActionSkipped,
+				Message:  "requires sudo privileges",
+			})
+			continue
+		}
+
+		res := gate.Execute(safety.MutationItem{
+			Path:     art.Path,
+			Mode:     effectiveMode(art.Mode, o.Purge),
+			Category: art.Kind,
+			Reason:   art.Reason,
+		})
+		rep.Mutations = append(rep.Mutations, res)
+		if res.Status == safety.ActionDeleted || res.Status == safety.ActionTrashed || res.Status == safety.ActionDryRun {
+			rep.TotalReclaimedBytes += res.Bytes
+		}
+	}
+
+	// 5. Handle pkgutil receipts forget.
+	for _, pkgID := range plan.PkgReceipts {
+		if effectiveDryRun {
+			rep.PkgForgetActions = append(rep.PkgForgetActions, fmt.Sprintf("dry_run: sudo pkgutil --forget %s", pkgID))
+		} else if os.Geteuid() == 0 {
+			if _, err := o.Runner.Run(ctx, "pkgutil", "--forget", pkgID); err != nil {
+				rep.PkgForgetActions = append(rep.PkgForgetActions, fmt.Sprintf("error: pkgutil --forget %s (%v)", pkgID, err))
+			} else {
+				rep.PkgForgetActions = append(rep.PkgForgetActions, fmt.Sprintf("forgot: %s", pkgID))
+			}
+		} else {
+			rep.PkgForgetActions = append(rep.PkgForgetActions, fmt.Sprintf("hint: sudo pkgutil --forget %s", pkgID))
+		}
+	}
+
+	return rep
+}
+
+func resolveTargetApp(ctx context.Context, o Options, apps []macos.AppBundle, query string) (macos.AppBundle, error) {
+	exp := expandWithHome(o.HomeDir, query)
+	ql := strings.ToLower(strings.TrimSpace(query))
+	qlNoExt := strings.TrimSuffix(ql, ".app")
+
+	// 1. Exact path match (even if outside AppDirs).
+	for _, a := range apps {
+		if filepath.Clean(a.Path) == exp {
+			return a, nil
+		}
+	}
+	if strings.HasSuffix(strings.ToLower(exp), ".app") {
+		if fi, err := os.Stat(exp); err == nil && fi.IsDir() {
+			return macos.InspectAppBundle(ctx, o.Runner, exp, false)
+		}
+	}
+
+	// 2. Exact BundleID match.
+	for _, a := range apps {
+		if a.BundleID != "" && strings.EqualFold(a.BundleID, ql) {
+			return a, nil
+		}
+	}
+
+	// 3. Exact Name or .app basename match.
+	for _, a := range apps {
+		base := strings.ToLower(strings.TrimSuffix(filepath.Base(a.Path), ".app"))
+		if strings.EqualFold(a.Name, ql) || strings.EqualFold(a.Name, qlNoExt) || base == qlNoExt {
+			return a, nil
+		}
+	}
+
+	// 4. Unique substring match.
+	var matches []macos.AppBundle
+	for _, a := range apps {
+		base := strings.ToLower(strings.TrimSuffix(filepath.Base(a.Path), ".app"))
+		if strings.Contains(strings.ToLower(a.Name), qlNoExt) ||
+			strings.Contains(base, qlNoExt) ||
+			strings.Contains(strings.ToLower(a.BundleID), ql) {
+			matches = append(matches, a)
+		}
+	}
+	if len(matches) == 1 {
+		return matches[0], nil
+	}
+	if len(matches) > 1 {
+		var names []string
+		for _, m := range matches {
+			names = append(names, m.Name)
+		}
+		return macos.AppBundle{}, fmt.Errorf("ambiguous app query %q matches multiple apps: %s", query, strings.Join(names, ", "))
+	}
+	return macos.AppBundle{}, fmt.Errorf("application not found: %s", query)
+}
+
+func findTeamIDSiblings(ctx context.Context, r macos.Runner, apps []macos.AppBundle, targetPath, teamID string) []string {
+	var others []macos.AppBundle
+	cleanTarget := filepath.Clean(targetPath)
+	for _, a := range apps {
+		if filepath.Clean(a.Path) == cleanTarget {
+			continue
+		}
+		others = append(others, a)
+	}
+	if len(others) == 0 {
+		return nil
+	}
+
+	teamIDs := make([]string, len(others))
+	workers := boundedWorkers(len(others))
+	ch := make(chan int, len(others))
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range ch {
+				select {
+				case <-ctx.Done():
+					return
+				default:
+				}
+				teamIDs[idx] = macos.QueryCodesignTeamID(ctx, r, others[idx].Path)
+			}
+		}()
+	}
+	for i := range others {
+		ch <- i
+	}
+	close(ch)
+	wg.Wait()
+
+	var siblings []string
+	for i, tid := range teamIDs {
+		if tid == teamID {
+			siblings = append(siblings, others[i].Name)
+		}
+	}
+	sort.Strings(siblings)
+	return siblings
+}
+
+func findCLISymlinks(binDirs []string, appPath string) []string {
+	cleanApp := filepath.Clean(appPath)
+	var out []string
+	for _, dir := range binDirs {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if e.Type()&os.ModeSymlink == 0 {
+				continue
+			}
+			linkPath := filepath.Join(dir, e.Name())
+			target, err := os.Readlink(linkPath)
+			if err != nil {
+				continue
+			}
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(dir, target)
+			}
+			target = filepath.Clean(target)
+			resolved := target
+			if r, err := filepath.EvalSymlinks(linkPath); err == nil {
+				resolved = filepath.Clean(r)
+			}
+			if target == cleanApp || isSubpath(target, cleanApp) || resolved == cleanApp || isSubpath(resolved, cleanApp) {
+				out = append(out, linkPath)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func tryAddExisting(base, name, kind, domain string, mode safety.DeleteMode, sudo bool, reason string, add func(Artifact)) {
+	p := filepath.Join(base, name)
+	if _, err := os.Lstat(p); err != nil {
+		return
+	}
+	add(Artifact{
+		Path:         p,
+		Kind:         kind,
+		Domain:       domain,
+		Mode:         mode,
+		Selected:     true,
+		RequiresSudo: sudo,
+		Reason:       reason,
+	})
+}
+
+func addGlobMatches(pattern, kind, domain string, mode safety.DeleteMode, sudo bool, reason string, add func(Artifact)) {
+	matches, err := filepath.Glob(pattern)
+	if err != nil {
+		return
+	}
+	sort.Strings(matches)
+	for _, p := range matches {
+		add(Artifact{
+			Path:         p,
+			Kind:         kind,
+			Domain:       domain,
+			Mode:         mode,
+			Selected:     true,
+			RequiresSudo: sudo,
+			Reason:       reason,
+		})
+	}
+}
+
+var genericAppNameBlock = map[string]bool{
+	"apple":               true,
+	"google":              true,
+	"microsoft":           true,
+	"library":             true,
+	"system":              true,
+	"caches":              true,
+	"preferences":         true,
+	"containers":          true,
+	"logs":                true,
+	"application support": true,
+}
+
+func candidateAppNames(app macos.AppBundle) []string {
+	seen := make(map[string]bool)
+	var out []string
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if len(s) < 3 {
+			return
+		}
+		low := strings.ToLower(s)
+		if genericAppNameBlock[low] || seen[low] {
+			return
+		}
+		seen[low] = true
+		out = append(out, s)
+	}
+	add(app.Name)
+	add(strings.TrimSuffix(filepath.Base(app.Path), ".app"))
+	return out
+}
+
+func guardMatchesTarget(guardTarget string, app macos.AppBundle) bool {
+	gt := strings.ToLower(strings.TrimSpace(guardTarget))
+	if gt == "" {
+		return false
+	}
+	gtNoExt := strings.TrimSuffix(gt, ".app")
+	base := strings.ToLower(strings.TrimSuffix(filepath.Base(app.Path), ".app"))
+	return strings.EqualFold(app.Name, gtNoExt) ||
+		strings.EqualFold(app.BundleID, gt) ||
+		base == gtNoExt
+}
+
+func containsProtectedDescendant(dir string, protected []string) bool {
+	for _, p := range protected {
+		if isSubpath(p, dir) {
+			return true
+		}
+	}
+	return false
+}
+
+func isAppRunning(pc safety.ProcessChecker, app macos.AppBundle) bool {
+	if pc == nil {
+		return false
+	}
+	for _, name := range []string{app.Executable, app.Name} {
+		if strings.TrimSpace(name) == "" {
+			continue
+		}
+		if running, err := pc.IsRunning(name); err == nil && running {
+			return true
+		}
+	}
+	return false
+}
+
+func effectiveMode(defaultMode safety.DeleteMode, purge bool) safety.DeleteMode {
+	if purge {
+		return safety.ModeDirect
+	}
+	return defaultMode
+}
+
+func appDomain(path, home string) string {
+	if home != "" && (path == home || isSubpath(path, home)) {
+		return "user"
+	}
+	return "system"
+}
+
+func requiresSudo(path, home string) bool {
+	if home != "" && isSubpath(path, home) {
+		return false
+	}
+	return true
+}
+
+func buildIgnoreSet(names []string) map[string]bool {
+	set := make(map[string]bool, len(names))
+	for _, n := range names {
+		t := strings.ToLower(strings.TrimSpace(n))
+		if t != "" {
+			set[t] = true
+		}
+	}
+	return set
+}
+
+func measureArtifacts(ctx context.Context, artifacts []Artifact) {
+	if len(artifacts) == 0 {
+		return
+	}
+	workers := boundedWorkers(len(artifacts))
+	ch := make(chan int, len(artifacts))
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range ch {
+				select {
+				case <-ctx.Done():
+					return
+				default:
+				}
+				sz, _ := safety.PathSizeBytes(artifacts[idx].Path)
+				artifacts[idx].Bytes = sz
+			}
+		}()
+	}
+	for i := range artifacts {
+		ch <- i
+	}
+	close(ch)
+	wg.Wait()
+}
+
+func boundedWorkers(n int) int {
+	w := runtime.NumCPU()
+	if w < 4 {
+		w = 4
+	}
+	if w > 8 {
+		w = 8
+	}
+	if w > n {
+		w = n
+	}
+	if w < 1 {
+		w = 1
+	}
+	return w
+}

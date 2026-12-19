@@ -1,0 +1,194 @@
+package tui
+
+import (
+	"fmt"
+	"strings"
+
+	tea "github.com/charmbracelet/bubbletea"
+
+	"macdr/internal/types"
+)
+
+const checklistPageSize = 14
+
+// ChecklistItem represents a single selectable or locked row in ChecklistModel.
+type ChecklistItem struct {
+	ID         string
+	Label      string
+	Detail     string
+	Badge      string
+	Bytes      uint64
+	Selected   bool
+	Locked     bool
+	LockReason string
+}
+
+// ChecklistModel is a scrollable multi-select BubbleTea checklist that strictly prevents toggling locked items.
+type ChecklistModel struct {
+	Title     string
+	Subtitle  string
+	Items     []ChecklistItem
+	Cursor    int
+	Offset    int
+	Confirmed bool
+	Canceled  bool
+	Height    int
+}
+
+// NewChecklistModel creates a checklist model with an initial scrolling viewport.
+func NewChecklistModel(title, subtitle string, items []ChecklistItem) ChecklistModel {
+	copied := make([]ChecklistItem, len(items))
+	copy(copied, items)
+	return ChecklistModel{
+		Title:    title,
+		Subtitle: subtitle,
+		Items:    copied,
+		Height:   checklistPageSize,
+	}
+}
+
+func (m ChecklistModel) Init() tea.Cmd { return nil }
+
+func (m ChecklistModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		if msg.Height > 10 {
+			m.Height = msg.Height - 8
+			if m.Height < 5 {
+				m.Height = 5
+			}
+		}
+		m.ensureVisible()
+	case tea.KeyMsg:
+		switch msg.String() {
+		case "up", "k":
+			if m.Cursor > 0 {
+				m.Cursor--
+				m.ensureVisible()
+			}
+		case "down", "j":
+			if m.Cursor < len(m.Items)-1 {
+				m.Cursor++
+				m.ensureVisible()
+			}
+		case " ":
+			if m.Cursor >= 0 && m.Cursor < len(m.Items) {
+				if !m.Items[m.Cursor].Locked {
+					m.Items[m.Cursor].Selected = !m.Items[m.Cursor].Selected
+				}
+			}
+		case "a":
+			// Toggle all unlocked items: if any unlocked item is unselected, select all; else deselect all.
+			anyUnselected := false
+			for _, it := range m.Items {
+				if !it.Locked && !it.Selected {
+					anyUnselected = true
+					break
+				}
+			}
+			for i := range m.Items {
+				if !m.Items[i].Locked {
+					m.Items[i].Selected = anyUnselected
+				}
+			}
+		case "enter":
+			m.Confirmed = true
+			return m, tea.Quit
+		case "q", "esc", "ctrl+c":
+			m.Canceled = true
+			return m, tea.Quit
+		}
+	}
+	return m, nil
+}
+
+func (m *ChecklistModel) ensureVisible() {
+	page := m.Height
+	if page <= 0 {
+		page = checklistPageSize
+	}
+	if m.Cursor < m.Offset {
+		m.Offset = m.Cursor
+	}
+	if m.Cursor >= m.Offset+page {
+		m.Offset = m.Cursor - page + 1
+	}
+	if m.Offset < 0 {
+		m.Offset = 0
+	}
+}
+
+// SelectedSummary returns the count and total bytes of selected (unlocked) items.
+func (m ChecklistModel) SelectedSummary() (count int, total uint64) {
+	for _, it := range m.Items {
+		if it.Selected && !it.Locked {
+			count++
+			total += it.Bytes
+		}
+	}
+	return count, total
+}
+
+func (m ChecklistModel) View() string {
+	var b strings.Builder
+	b.WriteString(titleStyle.Render(m.Title) + "\n")
+	if m.Subtitle != "" {
+		b.WriteString(subtitleStyle.Render(m.Subtitle) + "\n")
+	}
+	selCount, selBytes := m.SelectedSummary()
+	b.WriteString(fmt.Sprintf("Selected: %d item(s) • %s\n\n", selCount, types.FormatBytesDecimal(selBytes)))
+
+	if len(m.Items) == 0 {
+		b.WriteString(subtitleStyle.Render("  (no items)") + "\n")
+	} else {
+		page := m.Height
+		if page <= 0 {
+			page = checklistPageSize
+		}
+		end := m.Offset + page
+		if end > len(m.Items) {
+			end = len(m.Items)
+		}
+		for i := m.Offset; i < end; i++ {
+			it := m.Items[i]
+			cursor := "  "
+			if i == m.Cursor {
+				cursor = cursorStyle.Render("▸ ")
+			}
+			var check string
+			switch {
+			case it.Locked:
+				check = lockedStyle.Render("[LOCKED]")
+			case it.Selected:
+				check = selectedStyle.Render("[x]")
+			default:
+				check = "[ ]"
+			}
+			badge := ""
+			if it.Badge != "" {
+				switch it.Badge {
+				case "PROTECTED":
+					badge = lockedStyle.Render("[" + it.Badge + "]")
+				case "DIRECT":
+					badge = warnStyle.Render("[" + it.Badge + "]")
+				default:
+					badge = selectedStyle.Render("[" + it.Badge + "]")
+				}
+			}
+			sizeStr := types.FormatBytesDecimal(it.Bytes)
+			line := fmt.Sprintf("%s%s %-11s %10s  %s", cursor, check, badge, sizeStr, it.Label)
+			b.WriteString(line + "\n")
+			if it.Locked && it.LockReason != "" {
+				b.WriteString("              " + lockedStyle.Render("🔒 "+it.LockReason) + "\n")
+			} else if it.Detail != "" && i == m.Cursor {
+				b.WriteString("              " + subtitleStyle.Render(it.Detail) + "\n")
+			}
+		}
+		if len(m.Items) > page {
+			b.WriteString(subtitleStyle.Render(fmt.Sprintf("\nShowing %d–%d of %d", m.Offset+1, end, len(m.Items))) + "\n")
+		}
+	}
+
+	b.WriteString("\n" + helpStyle.Render("↑/↓ or j/k: move • Space: toggle • a: toggle all • Enter: confirm • q/Esc: cancel") + "\n")
+	return b.String()
+}

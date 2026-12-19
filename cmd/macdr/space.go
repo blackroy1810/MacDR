@@ -1,17 +1,23 @@
 package main
 
 import (
+	"context"
 	"os"
 
 	"github.com/spf13/cobra"
 
+	"macdr/internal/config"
 	"macdr/internal/space"
+	"macdr/internal/tui"
 	"macdr/internal/types"
 	"macdr/internal/ui"
 )
 
 func newSpaceCmd(gf *globalFlags) *cobra.Command {
-	var topN int
+	var (
+		topN    int
+		useTUI  bool
+	)
 	cmd := &cobra.Command{
 		Use:   "space [path]",
 		Short: "Analyze APFS capacity, swap, SSD SMART health, snapshots, and top directories",
@@ -25,21 +31,50 @@ func newSpaceCmd(gf *globalFlags) *cobra.Command {
 			if len(args) == 1 {
 				scanPath = args[0]
 			}
-			rep, err := space.Analyze(cmd.Context(), space.Options{
-				ScanPath: scanPath,
-				TopN:     topN,
-				Config:   cfg,
-			})
-			if err != nil {
-				return err
-			}
-			if gf.jsonOutput {
-				return ui.WriteJSON(os.Stdout, types.NewEnvelope("space", gf.dryRun, rep))
-			}
-			ui.RenderSpace(os.Stdout, rep)
-			return nil
+			return runSpaceWorkflow(cmd.Context(), gf, cfg, scanPath, topN, useTUI)
 		},
 	}
 	cmd.Flags().IntVar(&topN, "top", 20, "maximum number of top directories to display")
+	cmd.Flags().BoolVar(&useTUI, "tui", false, "launch interactive BubbleTea directory drill-down explorer")
 	return cmd
+}
+
+func runSpaceWorkflow(ctx context.Context, gf *globalFlags, cfg config.Config, scanPath string, topN int, useTUI bool) error {
+	rep, err := space.Analyze(ctx, space.Options{
+		ScanPath: scanPath,
+		TopN:     topN,
+		Config:   cfg,
+	})
+	if err != nil {
+		return err
+	}
+	if gf.jsonOutput {
+		return ui.WriteJSON(os.Stdout, types.NewEnvelope("space", gf.dryRun, rep))
+	}
+	if useTUI && tui.IsTTY(os.Stdin) && tui.IsTTY(os.Stdout) {
+		rootDir := scanPath
+		if rootDir == "" {
+			if h, herr := os.UserHomeDir(); herr == nil {
+				rootDir = h
+			} else {
+				rootDir = "/"
+			}
+		} else {
+			rootDir = config.ExpandPath(rootDir)
+		}
+		scanFn := func(sctx context.Context, dir string) ([]space.PathEntry, error) {
+			sub, serr := space.Analyze(sctx, space.Options{
+				ScanPath: dir,
+				TopN:     100,
+				Config:   cfg,
+			})
+			if serr != nil {
+				return nil, serr
+			}
+			return sub.TopDirs, nil
+		}
+		return tui.RunSpaceTree(ctx, rep, rootDir, scanFn)
+	}
+	ui.RenderSpace(os.Stdout, rep)
+	return nil
 }

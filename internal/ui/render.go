@@ -11,8 +11,10 @@ import (
 	"macdr/internal/clean"
 	"macdr/internal/config"
 	"macdr/internal/doctor"
+	"macdr/internal/safety"
 	"macdr/internal/space"
 	"macdr/internal/types"
+	"macdr/internal/uninstall"
 )
 
 var (
@@ -271,4 +273,175 @@ func RenderConfig(w io.Writer, cfg config.Config, path string) {
 	fmt.Fprintf(w, "  Spotlight exclusions:    %d entries\n", len(cfg.SpotlightRecommended))
 	fmt.Fprintf(w, "  Watchlist paths:         %d entries\n", len(cfg.WatchlistPaths))
 	fmt.Fprintf(w, "  Shared guards:           %d entries\n", len(cfg.SharedGuards))
+}
+
+func modeBadge(mode safety.DeleteMode, purge, sudo, isBrew bool) string {
+	var tags []string
+	if isBrew {
+		tags = append(tags, "BREW")
+	} else if purge || mode == safety.ModeDirect {
+		tags = append(tags, "DIRECT")
+	} else {
+		tags = append(tags, "TRASH")
+	}
+	if sudo {
+		tags = append(tags, "SUDO")
+	}
+	raw := "[" + strings.Join(tags, "][") + "]"
+	switch {
+	case isBrew:
+		return headerStyle.Render(raw)
+	case purge || mode == safety.ModeDirect:
+		return warnBadge.Render(raw)
+	default:
+		return passBadge.Render(raw)
+	}
+}
+
+// RenderUninstallPlan writes a clear summary of a 5-signal app uninstallation plan.
+func RenderUninstallPlan(w io.Writer, plan uninstall.Plan, purge bool) {
+	title := fmt.Sprintf("macdr uninstall — %s", plan.App.Name)
+	if purge {
+		title += " (PURGE: direct delete)"
+	} else {
+		title += " (Trash-first)"
+	}
+	fmt.Fprintf(w, "%s\n", headerStyle.Render(title))
+
+	section(w, "Application Identity")
+	fmt.Fprintf(w, "  Path:      %s\n", plan.App.Path)
+	if plan.App.BundleID != "" {
+		fmt.Fprintf(w, "  BundleID:  %s\n", plan.App.BundleID)
+	}
+	if plan.App.Version != "" {
+		fmt.Fprintf(w, "  Version:   %s\n", plan.App.Version)
+	}
+	if plan.TeamID != "" {
+		sib := "none"
+		if len(plan.TeamSiblings) > 0 {
+			sib = strings.Join(plan.TeamSiblings, ", ")
+		}
+		fmt.Fprintf(w, "  TeamID:    %s (siblings: %s)\n", plan.TeamID, sib)
+	}
+	if plan.BrewCaskToken != "" {
+		fmt.Fprintf(w, "  Brew Cask: %s\n", plan.BrewCaskToken)
+	}
+	if plan.RunningProcess {
+		fmt.Fprintf(w, "  %s Process appears to be running (will attempt graceful quit before removal)\n", warnBadge.Render("[WARN]"))
+	}
+
+	section(w, "Discovered Artifacts")
+	if len(plan.Artifacts) == 0 {
+		fmt.Fprintf(w, "  %s\n", dimStyle.Render("No artifacts discovered."))
+	}
+	for _, a := range plan.Artifacts {
+		isBrew := a.Kind == "app" && plan.BrewCaskToken != ""
+		fmt.Fprintf(w, "  %-18s %10s  %s\n", modeBadge(a.Mode, purge, a.RequiresSudo, isBrew), types.FormatBytesDecimal(a.Bytes), a.Path)
+		if a.Reason != "" {
+			fmt.Fprintf(w, "                                %s\n", dimStyle.Render(a.Kind+" — "+a.Reason))
+		}
+	}
+
+	if len(plan.Protected) > 0 {
+		section(w, "Protected Items (Locked & Never Deleted)")
+		for _, p := range plan.Protected {
+			fmt.Fprintf(w, "  %s %s\n", failBadge.Render("[PROTECTED]"), p.Path)
+			fmt.Fprintf(w, "              %s\n", dimStyle.Render(p.GuardSource+": "+p.Reason))
+		}
+	}
+
+	if len(plan.PkgReceipts) > 0 {
+		section(w, "Installer Receipts (pkgutil)")
+		for _, id := range plan.PkgReceipts {
+			fmt.Fprintf(w, "  · %s\n", id)
+		}
+	}
+
+	fmt.Fprintf(w, "\n  %s: %s\n", headerStyle.Render("Total reclaimable"), types.FormatBytesDecimal(plan.TotalBytes))
+}
+
+// RenderUninstallExec writes the execution or dry-run outcome of an uninstall plan.
+func RenderUninstallExec(w io.Writer, rep uninstall.ExecReport) {
+	title := fmt.Sprintf("macdr uninstall result — %s", rep.App.Name)
+	if rep.DryRun {
+		title += " (DRY-RUN)"
+	}
+	fmt.Fprintf(w, "%s\n", headerStyle.Render(title))
+
+	if rep.BrewAction != "" {
+		section(w, "Homebrew Cask")
+		fmt.Fprintf(w, "  %s\n", rep.BrewAction)
+	}
+	if len(rep.BootoutActions) > 0 {
+		section(w, "LaunchAgents Bootout")
+		for _, b := range rep.BootoutActions {
+			fmt.Fprintf(w, "  · %s\n", b)
+		}
+	}
+	if len(rep.Mutations) > 0 {
+		section(w, "File Mutations")
+		for _, m := range rep.Mutations {
+			fmt.Fprintf(w, "  [%-7s] %10s  %s\n", strings.ToUpper(string(m.Status)), types.FormatBytesDecimal(m.Bytes), m.Path)
+			if m.Message != "" {
+				fmt.Fprintf(w, "            %s\n", dimStyle.Render(m.Message))
+			}
+		}
+	}
+	if len(rep.Protected) > 0 {
+		section(w, "Protected Items Preserved")
+		for _, p := range rep.Protected {
+			fmt.Fprintf(w, "  %s %s (%s)\n", failBadge.Render("[PROTECTED]"), p.Path, p.GuardSource)
+		}
+	}
+	if len(rep.PkgForgetActions) > 0 {
+		section(w, "Installer Receipts")
+		for _, p := range rep.PkgForgetActions {
+			fmt.Fprintf(w, "  · %s\n", p)
+		}
+	}
+	if len(rep.Warnings) > 0 {
+		section(w, "Warnings")
+		for _, warn := range rep.Warnings {
+			fmt.Fprintf(w, "  %s %s\n", warnBadge.Render("[WARN]"), warn)
+		}
+	}
+
+	label := "Total reclaimed"
+	if rep.DryRun {
+		label = "Total reclaimable (dry-run)"
+	}
+	fmt.Fprintf(w, "\n  %s: %s\n", headerStyle.Render(label), types.FormatBytesDecimal(rep.TotalReclaimedBytes))
+}
+
+// RenderOrphans writes a summary of scanned and optionally cleaned orphaned app residuals.
+func RenderOrphans(w io.Writer, rep uninstall.OrphanReport, dryRun bool) {
+	title := "macdr uninstall --orphans"
+	if dryRun {
+		title += " (DRY-RUN)"
+	}
+	fmt.Fprintf(w, "%s\n", headerStyle.Render(title))
+	fmt.Fprintf(w, "  Scanned apps: %d | Orphans found: %d | Total: %s\n",
+		rep.ScannedApps, len(rep.Orphans), types.FormatBytesDecimal(rep.TotalBytes))
+
+	if len(rep.Orphans) > 0 {
+		section(w, "Orphaned Residuals")
+		for _, o := range rep.Orphans {
+			fmt.Fprintf(w, "  %-8s %-14s %10s  %s\n", o.Domain, modeBadge(o.Mode, false, o.RequiresSudo, false), types.FormatBytesDecimal(o.Bytes), o.Path)
+		}
+	}
+
+	if len(rep.Mutations) > 0 {
+		section(w, "Cleanup Outcomes")
+		for _, m := range rep.Mutations {
+			fmt.Fprintf(w, "  [%-7s] %10s  %s\n", strings.ToUpper(string(m.Status)), types.FormatBytesDecimal(m.Bytes), m.Path)
+			if m.Message != "" {
+				fmt.Fprintf(w, "            %s\n", dimStyle.Render(m.Message))
+			}
+		}
+		label := "Total reclaimed"
+		if dryRun {
+			label = "Total reclaimable (dry-run)"
+		}
+		fmt.Fprintf(w, "\n  %s: %s\n", headerStyle.Render(label), types.FormatBytesDecimal(rep.TotalReclaimedBytes))
+	}
 }
