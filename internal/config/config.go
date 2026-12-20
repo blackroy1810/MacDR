@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"os/user"
 	"path/filepath"
 	"strings"
 
@@ -88,24 +89,46 @@ func DefaultConfig() Config {
 				Reason: "Logic Pro shares GarageBand foundational Instrument Library and Apple Loops",
 			},
 		},
-		OrphanIgnoreNames: []string{
-			"AddressBook", "Animoji", "AppStore", "Apple", "Audio", "Avatar",
-			"Biome", "CallHistoryDB", "CallHistoryTransactions", "Caches",
-			"CloudDocs", "ConfigurationProfiles", "ContactStore", "ControlCenter",
-			"CoreData", "CoreParsec", "CrashReporter", "DifferentialPrivacy",
-			"DiskImages", "Dock", "FaceTime", "FileProvider", "Finance",
-			"FrontBoard", "GeoServices", "Google", "Homebrew", "IdentityServices",
-			"JetBrains", "Knowledge", "LaunchServices", "LocationSupport",
-			"MacUpdater", "MediaRemote", "Messages", "Metadata", "MobileMeAccounts",
-			"MobileSync", "Mozilla", "NetworkServiceProxy", "NotificationCenter",
-			"PassKit", "PrivateCloudCompute", "QuickLook", "ScreenTime",
-			"Spotlight", "SyncServices", "System Preferences", "Translation",
-			"Trial", "Ubiquity", "UserActivity", "Wallpapers", "WindowServer",
-			"antigravity", "claude", "codex", "conda", "cursor", "go-build",
-			"macdr", "mole", "ms-playwright", "node-gyp", "npm", "obsidian",
-			"pip", "pnpm", "pypoetry", "typescript", "uv", "yarn",
-		},
+		OrphanIgnoreNames: BuiltinProtectedOrphanNames(),
 	}
+}
+
+// BuiltinProtectedOrphanNames returns the non-overridable built-in orphan protection list.
+func BuiltinProtectedOrphanNames() []string {
+	return []string{
+		"AddressBook", "Animoji", "AppStore", "Apple", "Audio", "Avatar",
+		"Biome", "CallHistoryDB", "CallHistoryTransactions", "Caches",
+		"CloudDocs", "ConfigurationProfiles", "ContactStore", "ControlCenter",
+		"CoreData", "CoreParsec", "CrashReporter", "DifferentialPrivacy",
+		"DiskImages", "Dock", "FaceTime", "FileProvider", "Finance",
+		"FrontBoard", "GeoServices", "Google", "Homebrew", "IdentityServices",
+		"JetBrains", "Knowledge", "LaunchServices", "LocationSupport",
+		"MacUpdater", "MediaRemote", "Messages", "Metadata", "MobileMeAccounts",
+		"MobileSync", "Mozilla", "NetworkServiceProxy", "NotificationCenter",
+		"PassKit", "PrivateCloudCompute", "QuickLook", "ScreenTime",
+		"Spotlight", "SyncServices", "System Preferences", "Translation",
+		"Trial", "Ubiquity", "UserActivity", "Wallpapers", "WindowServer",
+		"antigravity", "claude", "codex", "conda", "cursor", "go-build",
+		"macdr", "mole", "ms-playwright", "node-gyp", "npm", "obsidian",
+		"pip", "pnpm", "pypoetry", "typescript", "uv", "yarn",
+	}
+}
+
+// ResolveUserHome resolves the real user's home directory, honoring SUDO_USER when running as root.
+func ResolveUserHome() (string, error) {
+	if os.Geteuid() == 0 {
+		sudoUser := strings.TrimSpace(os.Getenv("SUDO_USER"))
+		if sudoUser != "" && sudoUser != "root" {
+			if u, err := user.Lookup(sudoUser); err == nil && strings.TrimSpace(u.HomeDir) != "" {
+				return filepath.Clean(u.HomeDir), nil
+			}
+		}
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Clean(home), nil
 }
 
 // ConfigPath returns the active YAML configuration file path.
@@ -113,7 +136,7 @@ func ConfigPath() (string, error) {
 	if env := strings.TrimSpace(os.Getenv("MACDR_CONFIG")); env != "" {
 		return ExpandPath(env), nil
 	}
-	home, err := os.UserHomeDir()
+	home, err := ResolveUserHome()
 	if err != nil {
 		return "", err
 	}
@@ -179,22 +202,59 @@ func applyDefaults(cfg *Config) {
 	if len(cfg.ProjectRoots) == 0 {
 		cfg.ProjectRoots = def.ProjectRoots
 	}
-	if len(cfg.SharedGuards) == 0 {
-		cfg.SharedGuards = def.SharedGuards
-	}
-	if len(cfg.OrphanIgnoreNames) == 0 {
-		cfg.OrphanIgnoreNames = def.OrphanIgnoreNames
-	}
+	cfg.SharedGuards = unionSharedGuards(def.SharedGuards, cfg.SharedGuards)
+	cfg.OrphanIgnoreNames = unionStringsFold(def.OrphanIgnoreNames, cfg.OrphanIgnoreNames)
+	cfg.TelemetryMustAllowHosts = unionStringsFold(def.TelemetryMustAllowHosts, cfg.TelemetryMustAllowHosts)
 }
 
-// ExpandPath expands leading ~ to the current user's home directory and cleans the path.
+func unionStringsFold(base, extra []string) []string {
+	seen := make(map[string]bool, len(base)+len(extra))
+	out := make([]string, 0, len(base)+len(extra))
+	add := func(list []string) {
+		for _, item := range list {
+			t := strings.TrimSpace(item)
+			if t == "" {
+				continue
+			}
+			key := strings.ToLower(t)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, t)
+		}
+	}
+	add(base)
+	add(extra)
+	return out
+}
+
+func unionSharedGuards(base, extra []SharedGuard) []SharedGuard {
+	seen := make(map[string]bool, len(base)+len(extra))
+	out := make([]SharedGuard, 0, len(base)+len(extra))
+	add := func(list []SharedGuard) {
+		for _, g := range list {
+			key := strings.ToLower(strings.TrimSpace(g.TargetApp)) + "|" + strings.ToLower(strings.TrimSpace(g.WhenAppInstalled))
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, g)
+		}
+	}
+	add(base)
+	add(extra)
+	return out
+}
+
+// ExpandPath expands leading ~ to the resolved user home directory and cleans the path.
 func ExpandPath(p string) string {
 	p = strings.TrimSpace(p)
 	if p == "" {
 		return ""
 	}
 	if p == "~" || strings.HasPrefix(p, "~/") {
-		if home, err := os.UserHomeDir(); err == nil {
+		if home, err := ResolveUserHome(); err == nil {
 			if p == "~" {
 				return filepath.Clean(home)
 			}

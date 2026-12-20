@@ -1,4 +1,4 @@
-# macdr (`mdr`) — v1.0.0
+# macdr (`mdr`) — v1.1.0
 
 Personal macOS workstation maintenance, APFS storage forensics, baseline doctor, tiered cleanup, and 5-signal clean application uninstaller written in Go with BubbleTea interactive TUIs.
 
@@ -84,7 +84,7 @@ mdr clean --dry-run --json
 
 - **Tier 1 (Package Managers)**: `brew`, `conda`, `pip`/`pip3`, `npm` (checks `~/.npm` for root-owned entries before running), plus optional `--go` and `--uv`.
 - **Tier 2 (AI & Desktop Caches)**: Cursor ShipIt, Codex temp install directories, oversized Gemini task logs, Claude Desktop caches (gated on `Claude` process stopped). Large VM/recording paths are reported read-only as advisories and never deleted.
-- **Tier 3 (`--projects`)**: Detects stale build artifacts (`node_modules`, `.venv`, `target`, `dist`, `.next`) in inactive project directories and requires confirmation (or `--yes`).
+- **Tier 3 (`--projects`)**: Detects stale build artifacts (`node_modules`, `.venv`, `target`, `dist`, `.next`) in inactive project directories, verifies project markers (`package.json`, `Cargo.toml`, `pyvenv.cfg`, etc.), skips git-tracked artifacts (fail-closed via `git ls-files`), and requires confirmation (or `--yes`).
 
 ### 4. 5-Signal Clean Uninstaller & Orphan Scanner (`uninstall`)
 
@@ -94,15 +94,16 @@ mdr uninstall Cursor --dry-run     # Full 5-signal plan & dry-run preview
 mdr uninstall Cursor               # Interactive checklist (Trash-first default)
 mdr uninstall Cursor --purge       # Permanently delete instead of Trash
 mdr uninstall Cursor --json        # Read-only JSON plan (add --yes to execute)
-mdr uninstall --orphans            # Scan ~/Library residuals (unchecked by default)
+mdr uninstall --orphans            # Scan ~/Library residuals (unchecked by default, Trash-first)
 mdr uninstall --orphans --dry-run --json
+mdr uninstall --orphans --select ~/Library/Caches/com.example.old --yes  # Explicit non-interactive removal (blind --yes is refused)
 ```
 
 Five-signal detection:
-1. **`Info.plist` evidence** across `~/Library/*` and `/Library/Application Support/*`.
-2. **`codesign` TeamID reference counting** to protect shared `Group Containers/<TeamID>.*` when sibling apps remain installed.
-3. **Homebrew Cask & `pkgutil` receipts** (delegates `.app` removal to `brew uninstall --cask`).
-4. **Running processes, LaunchAgents/Daemons & CLI symlinks** (`launchctl bootout` before removing user plists).
+1. **`Info.plist` evidence** across `~/Library/*` and `/Library/Application Support/*`, with depth-3 recursive app discovery (no bundle/symlink descent) and longest-BundleID-prefix sibling protection (e.g. `Chrome` never sweeps `Chrome Canary` assets).
+2. **Fail-closed `codesign` TeamID reference counting** to protect shared `Group Containers/<TeamID>.*` when sibling apps remain installed or when `codesign` fails on another app (`team_id_uncertain`).
+3. **Homebrew Cask & safe `pkgutil` receipts** (delegates `.app` removal to `brew uninstall --cask`; queries `--only-files` plus strictly owned `--only-dirs` at depth >= 3 so shared BOM ancestors like `/Library/Audio` or `/usr/local/bin` are never targeted, and defaults `pkg_file` entries to unselected).
+4. **Running processes, LaunchAgents/Daemons & CLI symlinks** (polls graceful `osascript` quit before removing user data, uses strict token-boundary Launchd matching, and runs `launchctl bootout` before removing user plists).
 5. **`shared_guards` double-lock** (e.g., Logic Pro protects GarageBand `Instrument Library` and `Apple Loops`, preventing deletion of either protected paths or their parent directory and locking them inside `safety.Gate`).
 
 ### Configuration
@@ -131,7 +132,9 @@ Every `--json` command emits a uniform `Envelope`:
 ## Safety Model
 
 - Every file deletion or relocation routes exclusively through `internal/safety.Gate.Execute(...)`.
-- Protected system roots, keychains, SSH/GPG directories, iCloud/CloudStorage, symlink escapes, and active `shared_guards` prefixes are hard-blocked.
-- Trash-first default for `.app` bundles and user/app data; direct delete only for pure caches/logs or explicit `--purge`.
+- Protected system roots, shared structural directories (`/Library/Audio*`, `/Library/Frameworks`, `/usr/local/*`, `/opt/homebrew/*`), keychains, SSH/GPG directories, symlink escapes, TOCTOU parent directory identity changes, and active `shared_guards` prefixes are hard-blocked.
+- Non-home directories require matching `OwnerTokens` (enforced even in `--dry-run`). Built-in safety baselines (`OrphanIgnoreNames`, `TelemetryMustAllowHosts`, `SharedGuards`) are union-merged and cannot be erased by partial user YAML configs.
+- Trash-first default for `.app` bundles, user/app data, system-domain artifacts (never purged even with `--purge`), and all orphan scans, using native macOS Finder "Put Back" Trash (`NSFileManager trashItemAtURL`) when running as a regular user.
+- Non-interactive `uninstall --orphans --yes` refuses blind bulk deletion and requires explicit `--select <path>`.
 - `--dry-run` guarantees zero file deletions and zero mutating system commands.
-- Zero PII is hardcoded in source code; all paths and baselines are resolved dynamically or via YAML.
+- Zero PII is hardcoded in source code; all paths and baselines are resolved dynamically (honoring `SUDO_USER` under `sudo`) or via YAML.

@@ -10,7 +10,7 @@ import (
 	"macdr/internal/ui"
 )
 
-const appVersion = "macdr v1.0.0"
+const appVersion = "macdr v1.1.0"
 
 func newVersionCmd(gf *globalFlags) *cobra.Command {
 	return &cobra.Command{

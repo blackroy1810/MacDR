@@ -18,6 +18,9 @@ static macdr_apfs_cap_t macdr_query_apfs_capacity(const char *cpath) {
 	macdr_apfs_cap_t out = {0, 0, 0, 0};
 	@autoreleasepool {
 		NSString *path = [NSString stringWithUTF8String:cpath];
+		if (path == nil) {
+			return out;
+		}
 		NSURL *url = [NSURL fileURLWithPath:path];
 		NSError *err = nil;
 		NSArray<NSURLResourceKey> *keys = @[

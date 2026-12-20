@@ -66,6 +66,7 @@ type MutationItem struct {
 	Category              string     `json:"category"`
 	Reason                string     `json:"reason,omitempty"`
 	RequireProcessStopped string     `json:"require_process_stopped,omitempty"`
+	OwnerTokens           []string   `json:"owner_tokens,omitempty"`
 }
 
 // MutationResult captures the deterministic result of executing or previewing a MutationItem.
@@ -85,14 +86,15 @@ type Gate struct {
 	DryRun               bool
 	HomeDir              string
 	TrashDir             string
+	UseNativeTrash       bool
 	ProcessChecker       ProcessChecker
 	ExtraBlockedPrefixes []string
 	Now                  func() time.Time
 }
 
-// NewGate constructs a Gate bound to the current user's home and ~/.Trash directories.
+// NewGate constructs a Gate bound to the resolved user's home and ~/.Trash directories.
 func NewGate(dryRun bool) (*Gate, error) {
-	home, err := os.UserHomeDir()
+	home, err := config.ResolveUserHome()
 	if err != nil {
 		return nil, fmt.Errorf("resolve home directory: %w", err)
 	}
@@ -101,6 +103,7 @@ func NewGate(dryRun bool) (*Gate, error) {
 		DryRun:         dryRun,
 		HomeDir:        home,
 		TrashDir:       filepath.Join(home, ".Trash"),
+		UseNativeTrash: os.Geteuid() != 0,
 		ProcessChecker: PgrepChecker{},
 		Now:            time.Now,
 	}, nil
@@ -157,29 +160,64 @@ func (g *Gate) expandWithHome(p string) string {
 
 func (g *Gate) checkBlocked(clean string) error {
 	exactBlocked := map[string]bool{
-		"/":                             true,
-		"/System":                       true,
-		"/usr":                          true,
-		"/bin":                          true,
-		"/sbin":                         true,
-		"/etc":                          true,
-		"/var":                          true,
-		"/tmp":                          true,
-		"/private":                      true,
-		"/private/var":                  true,
-		"/private/etc":                  true,
-		"/private/tmp":                  true,
-		"/private/var/db":               true,
-		"/Library":                      true,
-		"/Library/Application Support":  true,
-		"/Library/Caches":               true,
-		"/Library/Preferences":          true,
-		"/Library/LaunchAgents":         true,
-		"/Library/LaunchDaemons":        true,
-		"/Applications":                 true,
-		"/Users":                        true,
-		"/Users/Shared":                 true,
-		"/Volumes":                      true,
+		"/":                                 true,
+		"/System":                           true,
+		"/usr":                              true,
+		"/usr/local":                        true,
+		"/usr/local/bin":                    true,
+		"/usr/local/sbin":                   true,
+		"/usr/local/lib":                    true,
+		"/usr/local/share":                  true,
+		"/usr/local/include":                true,
+		"/usr/local/opt":                    true,
+		"/usr/local/Cellar":                 true,
+		"/opt":                              true,
+		"/opt/homebrew":                     true,
+		"/opt/homebrew/bin":                 true,
+		"/opt/homebrew/sbin":                true,
+		"/opt/homebrew/lib":                 true,
+		"/opt/homebrew/share":               true,
+		"/opt/homebrew/opt":                 true,
+		"/opt/homebrew/Cellar":              true,
+		"/bin":                              true,
+		"/sbin":                             true,
+		"/etc":                              true,
+		"/var":                              true,
+		"/tmp":                              true,
+		"/private":                          true,
+		"/private/var":                      true,
+		"/private/etc":                      true,
+		"/private/tmp":                      true,
+		"/private/var/db":                   true,
+		"/Library":                          true,
+		"/Library/Application Support":      true,
+		"/Library/Caches":                   true,
+		"/Library/Preferences":              true,
+		"/Library/LaunchAgents":             true,
+		"/Library/LaunchDaemons":            true,
+		"/Library/Audio":                    true,
+		"/Library/Audio/Plug-Ins":           true,
+		"/Library/Audio/Plug-Ins/Components": true,
+		"/Library/Audio/Plug-Ins/VST":       true,
+		"/Library/Audio/Plug-Ins/VST3":      true,
+		"/Library/Audio/Plug-Ins/HAL":       true,
+		"/Library/Audio/Plug-Ins/MAS":       true,
+		"/Library/Frameworks":               true,
+		"/Library/Extensions":               true,
+		"/Library/SystemExtensions":         true,
+		"/Library/PrivilegedHelperTools":    true,
+		"/Library/Developer":                true,
+		"/Library/ScriptingAdditions":       true,
+		"/Library/Input Methods":            true,
+		"/Library/QuickLook":                true,
+		"/Library/Screen Savers":            true,
+		"/Library/Services":                 true,
+		"/Library/PreferencePanes":          true,
+		"/Library/Internet Plug-Ins":        true,
+		"/Applications":                     true,
+		"/Users":                            true,
+		"/Users/Shared":                     true,
+		"/Volumes":                          true,
 	}
 
 	prefixBlocked := []string{
@@ -285,6 +323,30 @@ func (g *Gate) Execute(item MutationItem) MutationResult {
 		return res
 	}
 
+	isSymlink := info.Mode()&os.ModeSymlink != 0
+
+	// Fail-closed ownership check for non-home directories (enforced even in dry-run).
+	if info.IsDir() && !isSymlink && !strings.HasSuffix(strings.ToLower(clean), ".app") && !isInsideHome(clean, g.HomeDir) {
+		parent := filepath.Dir(clean)
+		grandparent := filepath.Dir(parent)
+		owned := matchesOwnerToken(clean, item.OwnerTokens) ||
+			(filepath.Base(grandparent) == "Application Support" && matchesOwnerToken(parent, item.OwnerTokens))
+		if !owned {
+			res.Status = ActionError
+			res.Message = "safety: refusing to remove non-home directory without matching OwnerTokens: " + clean
+			return res
+		}
+	}
+
+	// Lightweight TOCTOU parent directory verification (must not be a symlink; track Dev/Ino).
+	parentDir := filepath.Dir(clean)
+	parentDev, parentIno, perr := statParentIdentity(parentDir)
+	if perr != nil {
+		res.Status = ActionError
+		res.Message = perr.Error()
+		return res
+	}
+
 	if item.RequireProcessStopped != "" && g.ProcessChecker != nil {
 		running, err := g.ProcessChecker.IsRunning(item.RequireProcessStopped)
 		if err != nil {
@@ -308,7 +370,18 @@ func (g *Gate) Execute(item MutationItem) MutationResult {
 		return res
 	}
 
-	isSymlink := info.Mode()&os.ModeSymlink != 0
+	// Re-verify parent directory identity immediately before live mutation.
+	nowDev, nowIno, perr2 := statParentIdentity(parentDir)
+	if perr2 != nil {
+		res.Status = ActionError
+		res.Message = perr2.Error()
+		return res
+	}
+	if nowDev != parentDev || nowIno != parentIno {
+		res.Status = ActionError
+		res.Message = "safety: parent directory identity changed before mutation (TOCTOU guard): " + parentDir
+		return res
+	}
 
 	switch mode {
 	case ModeDirect:
@@ -349,6 +422,11 @@ func (g *Gate) Execute(item MutationItem) MutationResult {
 }
 
 func (g *Gate) moveToTrash(clean string) (string, error) {
+	if g.UseNativeTrash {
+		if dst, err := trashItemNative(clean); err == nil && dst != "" {
+			return dst, nil
+		}
+	}
 	if strings.TrimSpace(g.TrashDir) == "" {
 		return "", errors.New("trash directory is not configured")
 	}
@@ -428,4 +506,103 @@ func allocatedBytes(fi os.FileInfo) uint64 {
 		return uint64(fi.Size())
 	}
 	return 0
+}
+
+func statParentIdentity(parentDir string) (dev uint64, ino uint64, err error) {
+	fi, lerr := os.Lstat(parentDir)
+	if lerr != nil {
+		return 0, 0, fmt.Errorf("safety: parent directory lstat failed for %s: %w", parentDir, lerr)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return 0, 0, fmt.Errorf("safety: refusing mutation under symlink parent directory: %s", parentDir)
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, 0, fmt.Errorf("safety: unable to inspect parent directory inode for %s", parentDir)
+	}
+	return uint64(st.Dev), uint64(st.Ino), nil
+}
+
+func isInsideHome(clean, homeDir string) bool {
+	if strings.TrimSpace(homeDir) == "" {
+		return false
+	}
+	ch := filepath.Clean(homeDir)
+	if clean == ch || strings.HasPrefix(clean, ch+string(os.PathSeparator)) {
+		return true
+	}
+	resolvedHome, err := filepath.EvalSymlinks(ch)
+	if err != nil {
+		return false
+	}
+	rh := filepath.Clean(resolvedHome)
+	if clean == rh || strings.HasPrefix(clean, rh+string(os.PathSeparator)) {
+		return true
+	}
+	if resolvedParent, perr := filepath.EvalSymlinks(filepath.Dir(clean)); perr == nil {
+		rc := filepath.Join(filepath.Clean(resolvedParent), filepath.Base(clean))
+		if rc == rh || strings.HasPrefix(rc, rh+string(os.PathSeparator)) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesOwnerToken(clean string, ownerTokens []string) bool {
+	if len(ownerTokens) == 0 {
+		return false
+	}
+	base := strings.ToLower(strings.TrimSpace(filepath.Base(clean)))
+	if base == "" {
+		return false
+	}
+	baseSegs := splitMatchSegments(base)
+	baseCompact := compactAlnum(base)
+
+	for _, raw := range ownerTokens {
+		tok := strings.ToLower(strings.TrimSpace(raw))
+		if len(tok) < 3 {
+			continue
+		}
+		if base == tok {
+			return true
+		}
+		// Require length >= 4 for prefix/segment/compact matching to avoid short generic tokens (e.g. "Pro", "Mac").
+		if len(tok) < 4 {
+			continue
+		}
+		if strings.HasPrefix(base, tok+".") ||
+			strings.HasPrefix(base, tok+"-") ||
+			strings.HasPrefix(base, tok+"_") ||
+			strings.HasPrefix(base, tok+" ") {
+			return true
+		}
+		for _, seg := range baseSegs {
+			if seg == tok {
+				return true
+			}
+		}
+		tokCompact := compactAlnum(tok)
+		if len(baseCompact) >= 4 && len(tokCompact) >= 4 && baseCompact == tokCompact {
+			return true
+		}
+	}
+	return false
+}
+
+func splitMatchSegments(s string) []string {
+	return strings.FieldsFunc(s, func(r rune) bool {
+		return r == '.' || r == '-' || r == '_' || r == ' '
+	})
+}
+
+func compactAlnum(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }

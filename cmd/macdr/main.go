@@ -1,15 +1,19 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 
 	"github.com/spf13/cobra"
 
 	"macdr/internal/clean"
 	"macdr/internal/config"
 	"macdr/internal/doctor"
+	"macdr/internal/safety"
 	"macdr/internal/tui"
 	"macdr/internal/ui"
 	"macdr/internal/uninstall"
@@ -63,9 +67,14 @@ func newRootCmd() *cobra.Command {
 			case tui.ActionSpace:
 				return runSpaceWorkflow(ctx, gf, cfg, "", 20, true)
 			case tui.ActionClean:
+				previewGate, gerr := safety.NewGate(true)
+				if gerr != nil {
+					return gerr
+				}
 				preview, cerr := clean.Run(ctx, clean.Options{
 					DryRun: true,
 					Config: cfg,
+					Gate:   previewGate,
 				})
 				if cerr != nil {
 					return cerr
@@ -78,9 +87,14 @@ func newRootCmd() *cobra.Command {
 					fmt.Fprintln(os.Stdout, "Canceled. No files were removed.")
 					return nil
 				}
+				liveGate, gerr := safety.NewGate(false)
+				if gerr != nil {
+					return gerr
+				}
 				live, cerr := clean.Run(ctx, clean.Options{
 					DryRun: false,
 					Config: cfg,
+					Gate:   liveGate,
 					ConfirmFn: func(p string) bool {
 						return promptConfirm(os.Stdin, os.Stderr, p)
 					},
@@ -91,15 +105,25 @@ func newRootCmd() *cobra.Command {
 				ui.RenderClean(os.Stdout, live, false)
 				return nil
 			case tui.ActionUninstall:
+				gate, gerr := safety.NewGate(gf.dryRun)
+				if gerr != nil {
+					return gerr
+				}
 				return runUninstallFlow(ctx, gf, uninstall.Options{
 					DryRun: gf.dryRun,
 					Config: cfg,
-				}, "", false)
+					Gate:   gate,
+				}, "", false, nil)
 			case tui.ActionOrphans:
+				gate, gerr := safety.NewGate(gf.dryRun)
+				if gerr != nil {
+					return gerr
+				}
 				return runOrphansFlow(ctx, gf, uninstall.Options{
 					DryRun: gf.dryRun,
 					Config: cfg,
-				}, false)
+					Gate:   gate,
+				}, false, nil)
 			default:
 				return nil
 			}
@@ -122,7 +146,9 @@ func newRootCmd() *cobra.Command {
 }
 
 func main() {
-	if err := newRootCmd().Execute(); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := newRootCmd().ExecuteContext(ctx); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

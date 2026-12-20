@@ -76,3 +76,74 @@ func TestSaveLoadAndExpandPath(t *testing.T) {
 		t.Fatalf("unexpected ExpandPath(~) result: %q", ExpandPath("~"))
 	}
 }
+
+func TestLoadMergesSafetyBaselinesInsteadOfReplacing(t *testing.T) {
+	tmp := t.TempDir()
+	cfgFile := filepath.Join(tmp, "config.yaml")
+	t.Setenv("MACDR_CONFIG", cfgFile)
+
+	customYAML := `orphan_ignore_names:
+  - MyCustomCLI
+  - mobilesync
+telemetry_must_allow_hosts:
+  - custom.example.com
+  - oauth2.googleapis.com
+shared_guards:
+  - when_app_installed: /Applications/OtherPro.app
+    target_app: OtherLite
+    protected_paths:
+      - /Library/Application Support/OtherShared
+    reason: test custom guard
+`
+	if err := os.WriteFile(cfgFile, []byte(customYAML), 0o600); err != nil {
+		t.Fatalf("write custom yaml: %v", err)
+	}
+
+	loaded, _, err := Load()
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+
+	containsFold := func(list []string, want string) bool {
+		for _, v := range list {
+			if v == want {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, want := range []string{"MobileSync", "AddressBook", "MyCustomCLI"} {
+		if !containsFold(loaded.OrphanIgnoreNames, want) {
+			t.Fatalf("expected OrphanIgnoreNames to contain %q, got %v", want, loaded.OrphanIgnoreNames)
+		}
+	}
+	for _, want := range []string{"oauth2.googleapis.com", "custom.example.com"} {
+		if !containsFold(loaded.TelemetryMustAllowHosts, want) {
+			t.Fatalf("expected TelemetryMustAllowHosts to contain %q, got %v", want, loaded.TelemetryMustAllowHosts)
+		}
+	}
+
+	mobileSyncCount := 0
+	for _, v := range loaded.OrphanIgnoreNames {
+		if v == "MobileSync" || v == "mobilesync" {
+			mobileSyncCount++
+		}
+	}
+	if mobileSyncCount != 1 {
+		t.Fatalf("expected case-insensitive deduplication of MobileSync, got count=%d", mobileSyncCount)
+	}
+	foundLogicGuard := false
+	foundCustomGuard := false
+	for _, g := range loaded.SharedGuards {
+		if g.TargetApp == "GarageBand" && g.WhenAppInstalled == "/Applications/Logic Pro.app" {
+			foundLogicGuard = true
+		}
+		if g.TargetApp == "OtherLite" && g.WhenAppInstalled == "/Applications/OtherPro.app" {
+			foundCustomGuard = true
+		}
+	}
+	if !foundLogicGuard || !foundCustomGuard {
+		t.Fatalf("expected both built-in Logic Pro guard and custom guard, got %+v", loaded.SharedGuards)
+	}
+}

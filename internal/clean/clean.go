@@ -107,7 +107,7 @@ type Report struct {
 // Run executes Tier 1, Tier 2, optional Tier 3 cleanups, advisory scans, and post-clean smart alerts.
 func Run(ctx context.Context, opts Options) (Report, error) {
 	if opts.HomeDir == "" {
-		if h, err := os.UserHomeDir(); err == nil {
+		if h, err := config.ResolveUserHome(); err == nil {
 			opts.HomeDir = filepath.Clean(h)
 		}
 	} else {
@@ -140,6 +140,7 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 			DryRun:         opts.DryRun,
 			HomeDir:        opts.HomeDir,
 			TrashDir:       filepath.Join(opts.HomeDir, ".Trash"),
+			UseNativeTrash: os.Geteuid() != 0 && isRealUserHome(opts.HomeDir),
 			ProcessChecker: safety.PgrepChecker{},
 			Now:            opts.Now,
 		}
@@ -173,7 +174,7 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 		if staleDays <= 0 {
 			staleDays = defaultStaleDays
 		}
-		rep.ProjectArtifacts = runTier3(opts, staleDays, &gate, effectiveDryRun)
+		rep.ProjectArtifacts = runTier3(ctx, opts, staleDays, &gate, effectiveDryRun)
 	}
 
 	for _, m := range rep.Mutations {
@@ -409,7 +410,7 @@ func scanAdvisories(home string) []AdvisoryItem {
 	return out
 }
 
-func runTier3(opts Options, staleDays int, gate *safety.Gate, dryRun bool) []ProjectArtifact {
+func runTier3(ctx context.Context, opts Options, staleDays int, gate *safety.Gate, dryRun bool) []ProjectArtifact {
 	now := opts.Now()
 	var out []ProjectArtifact
 
@@ -436,6 +437,12 @@ func runTier3(opts Options, staleDays int, gate *safety.Gate, dryRun bool) []Pro
 			for _, kind := range staleArtifactKinds {
 				artPath := filepath.Join(projDir, kind)
 				if _, err := os.Lstat(artPath); err != nil {
+					continue
+				}
+				if !hasProjectMarker(projDir, artPath, kind) {
+					continue
+				}
+				if isGitTrackedArtifact(ctx, opts.Runner, projDir, kind) {
 					continue
 				}
 				sz, _ := safety.PathSizeBytes(artPath)
@@ -607,4 +614,54 @@ func firstLine(s, fallback string) string {
 		}
 	}
 	return fallback
+}
+
+func fileExists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
+}
+
+func hasProjectMarker(projDir, artPath, kind string) bool {
+	switch kind {
+	case "node_modules", "dist", ".next":
+		return fileExists(filepath.Join(projDir, "package.json"))
+	case "target":
+		return fileExists(filepath.Join(projDir, "Cargo.toml")) ||
+			fileExists(filepath.Join(projDir, "pom.xml")) ||
+			fileExists(filepath.Join(projDir, "build.gradle")) ||
+			fileExists(filepath.Join(projDir, "build.gradle.kts"))
+	case ".venv":
+		return fileExists(filepath.Join(artPath, "pyvenv.cfg")) ||
+			fileExists(filepath.Join(projDir, "pyproject.toml")) ||
+			fileExists(filepath.Join(projDir, "requirements.txt"))
+	default:
+		return false
+	}
+}
+
+func isGitTrackedArtifact(ctx context.Context, runner macos.Runner, projDir, kind string) bool {
+	if !fileExists(filepath.Join(projDir, ".git")) {
+		return false
+	}
+	if _, err := runner.LookPath("git"); err != nil {
+		// Fail closed if .git exists but git is unavailable.
+		return true
+	}
+	res, err := runner.Run(ctx, "git", "-C", projDir, "ls-files", "--", kind)
+	if err != nil {
+		// Fail closed if git ls-files errors.
+		return true
+	}
+	return strings.TrimSpace(res.Stdout) != ""
+}
+
+func isRealUserHome(homeDir string) bool {
+	if strings.TrimSpace(homeDir) == "" {
+		return false
+	}
+	realHome, err := config.ResolveUserHome()
+	if err != nil {
+		return false
+	}
+	return filepath.Clean(homeDir) == filepath.Clean(realHome)
 }

@@ -198,3 +198,113 @@ func TestSymlinkIsUnlinkedWithoutDeletingTarget(t *testing.T) {
 		t.Fatalf("real target behind symlink must remain intact: %v", err)
 	}
 }
+
+func TestValidatePathBlocksSharedStructuralDirs(t *testing.T) {
+	g, _ := newTestGate(t, true)
+	blocked := []string{
+		"/Library/Audio",
+		"/Library/Audio/Plug-Ins/Components",
+		"/usr/local/bin",
+		"/opt/homebrew",
+		"/Library/Frameworks",
+	}
+	for _, p := range blocked {
+		if _, err := g.ValidatePath(p); err == nil {
+			t.Errorf("expected structural dir %q to be blocked", p)
+		}
+	}
+}
+
+func TestNonHomeDirectoryRequiresMatchingOwnerTokens(t *testing.T) {
+	// Use separate temp dirs so target is strictly outside g.HomeDir.
+	home := t.TempDir()
+	sysRoot := t.TempDir()
+
+	sharedDir := filepath.Join(sysRoot, "Library", "SharedStuff")
+	ownedDir := filepath.Join(sysRoot, "Library", "Application Support", "BarApp")
+	if err := os.MkdirAll(sharedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(ownedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	dryGate := &Gate{
+		DryRun:         true,
+		HomeDir:        home,
+		TrashDir:       filepath.Join(home, ".Trash"),
+		ProcessChecker: stubProcessChecker{},
+		Now:            time.Now,
+	}
+
+	// Rejected without OwnerTokens even in DryRun.
+	res1 := dryGate.Execute(MutationItem{Path: sharedDir, Mode: ModeTrash, Category: "pkg_file"})
+	if res1.Status != ActionError || !strings.Contains(res1.Message, "OwnerTokens") {
+		t.Fatalf("expected non-home dir without OwnerTokens rejected in dry-run, got %+v", res1)
+	}
+
+	// Rejected when OwnerTokens do not match basename.
+	res2 := dryGate.Execute(MutationItem{
+		Path:        sharedDir,
+		Mode:        ModeTrash,
+		Category:    "pkg_file",
+		OwnerTokens: []string{"com.foo.bar", "BarApp"},
+	})
+	if res2.Status != ActionError || !strings.Contains(res2.Message, "OwnerTokens") {
+		t.Fatalf("expected unowned non-home dir rejected in dry-run, got %+v", res2)
+	}
+
+	// Allowed when OwnerTokens match basename.
+	res3 := dryGate.Execute(MutationItem{
+		Path:        ownedDir,
+		Mode:        ModeTrash,
+		Category:    "pkg_file",
+		OwnerTokens: []string{"com.foo.bar", "BarApp"},
+	})
+	if res3.Status != ActionDryRun {
+		t.Fatalf("expected owned non-home dir allowed in dry-run, got %+v", res3)
+	}
+
+	// Safe child under Application Support/<OwnedApp>/<SafeChild> is allowed.
+	gbSafeChild := filepath.Join(sysRoot, "Library", "Application Support", "GarageBand", "Learn to Play")
+	if err := os.MkdirAll(gbSafeChild, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	res4 := dryGate.Execute(MutationItem{
+		Path:        gbSafeChild,
+		Mode:        ModeTrash,
+		Category:    "support",
+		OwnerTokens: []string{"GarageBand"},
+	})
+	if res4.Status != ActionDryRun {
+		t.Fatalf("expected Application Support/GarageBand/Learn to Play allowed, got %+v", res4)
+	}
+
+	// 3-char token "Pro" must NOT match "Logic Pro" via segment/prefix matching.
+	logicDir := filepath.Join(sysRoot, "Library", "Application Support", "Logic Pro")
+	fooDir := filepath.Join(sysRoot, "Library", "Application Support", "Foo")
+	if err := os.MkdirAll(logicDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(fooDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	res5 := dryGate.Execute(MutationItem{
+		Path:        logicDir,
+		Mode:        ModeTrash,
+		Category:    "support",
+		OwnerTokens: []string{"Pro"},
+	})
+	if res5.Status != ActionError {
+		t.Fatalf("expected 3-char token 'Pro' rejected for 'Logic Pro', got %+v", res5)
+	}
+	res6 := dryGate.Execute(MutationItem{
+		Path:        fooDir,
+		Mode:        ModeTrash,
+		Category:    "support",
+		OwnerTokens: []string{"Foo"},
+	})
+	if res6.Status != ActionDryRun {
+		t.Fatalf("expected exact 3-char token 'Foo' allowed for 'Foo', got %+v", res6)
+	}
+}

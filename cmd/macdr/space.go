@@ -54,7 +54,7 @@ func runSpaceWorkflow(ctx context.Context, gf *globalFlags, cfg config.Config, s
 	if useTUI && tui.IsTTY(os.Stdin) && tui.IsTTY(os.Stdout) {
 		rootDir := scanPath
 		if rootDir == "" {
-			if h, herr := os.UserHomeDir(); herr == nil {
+			if h, herr := config.ResolveUserHome(); herr == nil {
 				rootDir = h
 			} else {
 				rootDir = "/"

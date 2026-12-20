@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"macdr/internal/macos"
 	"macdr/internal/safety"
@@ -54,6 +55,9 @@ func ListInstalledApps(ctx context.Context, opts Options) []macos.AppBundle {
 
 // PlanApp builds a 5-signal uninstallation plan for the application matching query.
 func PlanApp(ctx context.Context, opts Options, query string) (Plan, error) {
+	if err := ctx.Err(); err != nil {
+		return Plan{}, err
+	}
 	o := opts.withDefaults()
 	q := strings.TrimSpace(query)
 	if q == "" {
@@ -67,6 +71,12 @@ func PlanApp(ctx context.Context, opts Options, query string) (Plan, error) {
 	}
 
 	apps := macos.DiscoverApps(ctx, o.Runner, o.AppDirs, false)
+	sysApps := macos.DiscoverApps(ctx, o.Runner, o.SystemAppDirs, false)
+	allApps := make([]macos.AppBundle, 0, len(apps)+len(sysApps))
+	allApps = append(allApps, apps...)
+	allApps = append(allApps, sysApps...)
+	ownerIdx := NewOwnershipIndex(allApps)
+
 	target, err := resolveTargetApp(ctx, o, apps, q)
 	if err != nil {
 		return Plan{}, err
@@ -76,6 +86,7 @@ func PlanApp(ctx context.Context, opts Options, query string) (Plan, error) {
 	}
 
 	plan := Plan{App: target}
+	ownerTokens := buildOwnerTokens(target)
 
 	// Collect shared_guards locks up front (Signal 5) so we enforce them before adding system/pkg artifacts too.
 	sharedProtectedPaths := make(map[string]bool)
@@ -171,7 +182,7 @@ func PlanApp(ctx context.Context, opts Options, query string) (Plan, error) {
 			if bid != "" {
 				tryAddExisting(base, bid, spec.kind, "user", spec.mode, false, "BundleID match", addArtifact)
 				if spec.rel == "Caches" {
-					addGlobMatches(filepath.Join(base, bid+".*"), spec.kind, "user", spec.mode, false, "BundleID helper cache", addArtifact)
+					addGlobMatchesFiltered(filepath.Join(base, bid+".*"), spec.kind, "user", spec.mode, false, "BundleID helper cache", target, ownerIdx, addArtifact)
 				}
 			}
 			for _, nm := range matchNames {
@@ -203,8 +214,8 @@ func PlanApp(ctx context.Context, opts Options, query string) (Plan, error) {
 			// Preferences: exact + glob BundleID.*.plist + ByHost.
 			prefsDir := filepath.Join(userLib, "Preferences")
 			tryAddExisting(prefsDir, bid+".plist", "preferences", "user", safety.ModeTrash, false, "BundleID plist", addArtifact)
-			addGlobMatches(filepath.Join(prefsDir, bid+".*.plist"), "preferences", "user", safety.ModeTrash, false, "BundleID helper plist", addArtifact)
-			addGlobMatches(filepath.Join(prefsDir, "ByHost", bid+".*.plist"), "preferences", "user", safety.ModeTrash, false, "BundleID ByHost plist", addArtifact)
+			addGlobMatchesFiltered(filepath.Join(prefsDir, bid+".*.plist"), "preferences", "user", safety.ModeTrash, false, "BundleID helper plist", target, ownerIdx, addArtifact)
+			addGlobMatchesFiltered(filepath.Join(prefsDir, "ByHost", bid+".*.plist"), "preferences", "user", safety.ModeTrash, false, "BundleID ByHost plist", target, ownerIdx, addArtifact)
 		}
 	}
 
@@ -249,16 +260,21 @@ func PlanApp(ctx context.Context, opts Options, query string) (Plan, error) {
 		})
 	}
 
-	// Signal 2: codesign TeamID reference counting for Group Containers.
-	teamID := macos.QueryCodesignTeamID(ctx, o.Runner, target.Path)
-	target.TeamID = teamID
-	plan.App.TeamID = teamID
-	plan.TeamID = teamID
-	if teamID != "" && o.HomeDir != "" {
+	// Signal 2: fail-closed codesign TeamID reference counting for Group Containers.
+	teamID, targetCSErr := macos.QueryCodesignTeamID(ctx, o.Runner, target.Path)
+	if targetCSErr == nil {
+		target.TeamID = teamID
+		plan.App.TeamID = teamID
+		plan.TeamID = teamID
+	}
+	if targetCSErr == nil && teamID != "" && o.HomeDir != "" {
 		gcMatches, _ := filepath.Glob(filepath.Join(o.HomeDir, "Library", "Group Containers", teamID+".*"))
 		sort.Strings(gcMatches)
 		if len(gcMatches) > 0 {
-			siblings := findTeamIDSiblings(ctx, o.Runner, apps, target.Path, teamID)
+			siblings, uncertain, sibErr := findTeamIDSiblings(ctx, o.Runner, allApps, target.Path, teamID)
+			if sibErr != nil {
+				return Plan{}, sibErr
+			}
 			plan.TeamSiblings = siblings
 			if len(siblings) > 0 {
 				reason := fmt.Sprintf("shared Group Container protected (TeamID %s used by: %s)", teamID, strings.Join(siblings, ", "))
@@ -266,6 +282,15 @@ func PlanApp(ctx context.Context, opts Options, query string) (Plan, error) {
 					plan.Protected = append(plan.Protected, ProtectedItem{
 						Path:        filepath.Clean(gc),
 						GuardSource: "team_id_sibling",
+						Reason:      reason,
+					})
+				}
+			} else if len(uncertain) > 0 {
+				reason := fmt.Sprintf("Group Container preserved fail-closed (codesign failed for: %s)", strings.Join(uncertain, ", "))
+				for _, gc := range gcMatches {
+					plan.Protected = append(plan.Protected, ProtectedItem{
+						Path:        filepath.Clean(gc),
+						GuardSource: "team_id_uncertain",
 						Reason:      reason,
 					})
 				}
@@ -284,16 +309,34 @@ func PlanApp(ctx context.Context, opts Options, query string) (Plan, error) {
 		}
 	}
 
-	// Signal 3b: pkgutil receipts.
+	// Signal 3b: pkgutil receipts (--only-files + filtered owned --only-dirs, default unselected).
 	if bid != "" {
 		gate := o.makeGate(true, protectedList)
-		if receipts, rerr := macos.QueryPkgReceipts(ctx, o.Runner, bid); rerr == nil {
+		if receipts, rerr := macos.QueryPkgReceipts(ctx, o.Runner, bid, ownerTokens); rerr == nil {
 			for _, rec := range receipts {
+				if _, claimed := ownerIdx.ClaimedByOtherApp(rec.PackageID, target); claimed {
+					continue
+				}
 				plan.PkgReceipts = append(plan.PkgReceipts, rec.PackageID)
-				for _, f := range rec.Files {
+				candidates := make([]string, 0, len(rec.Dirs)+len(rec.Files))
+				candidates = append(candidates, rec.Dirs...)
+				candidates = append(candidates, rec.Files...)
+				for _, f := range candidates {
 					cf := filepath.Clean(f)
 					if cf == target.Path || isSubpath(cf, target.Path) {
 						continue
+					}
+					if ownerIdx.IsInsideOtherAppBundle(cf, target) {
+						continue
+					}
+					if _, claimed := ownerIdx.ClaimedByOtherApp(filepath.Base(cf), target); claimed {
+						continue
+					}
+					parent := filepath.Dir(cf)
+					if parent == "/usr/local/bin" || parent == "/opt/homebrew/bin" {
+						if !matchesSharedBinName(cf, target) {
+							continue
+						}
 					}
 					if _, statErr := os.Lstat(cf); statErr != nil {
 						continue
@@ -306,7 +349,7 @@ func PlanApp(ctx context.Context, opts Options, query string) (Plan, error) {
 						Kind:         "pkg_file",
 						Domain:       appDomain(cf, o.HomeDir),
 						Mode:         safety.ModeTrash,
-						Selected:     true,
+						Selected:     false, // opt-in for pkg_file artifacts
 						RequiresSudo: requiresSudo(cf, o.HomeDir),
 						Reason:       fmt.Sprintf("pkgutil receipt %s", rec.PackageID),
 					})
@@ -315,13 +358,12 @@ func PlanApp(ctx context.Context, opts Options, query string) (Plan, error) {
 		}
 	}
 
-	// Signal 4: running process, LaunchAgents/LaunchDaemons, dangling CLI symlinks.
+	// Signal 4: running process, LaunchAgents/LaunchDaemons (strict token-boundary match), dangling CLI symlinks.
 	plan.RunningProcess = isAppRunning(o.ProcessChecker, target)
 
 	if bid != "" {
 		if o.HomeDir != "" {
-			userLA, _ := filepath.Glob(filepath.Join(userLib, "LaunchAgents", "*"+bid+"*.plist"))
-			sort.Strings(userLA)
+			userLA := matchLaunchdPlists(filepath.Join(userLib, "LaunchAgents"), bid, target, ownerIdx)
 			for _, p := range userLA {
 				label := macos.ReadLaunchdLabel(ctx, o.Runner, p)
 				addArtifact(Artifact{
@@ -336,8 +378,7 @@ func PlanApp(ctx context.Context, opts Options, query string) (Plan, error) {
 			}
 		}
 
-		sysLA, _ := filepath.Glob(filepath.Join(o.SystemLibraryDir, "LaunchAgents", "*"+bid+"*.plist"))
-		sort.Strings(sysLA)
+		sysLA := matchLaunchdPlists(filepath.Join(o.SystemLibraryDir, "LaunchAgents"), bid, target, ownerIdx)
 		for _, p := range sysLA {
 			label := macos.ReadLaunchdLabel(ctx, o.Runner, p)
 			addArtifact(Artifact{
@@ -352,8 +393,7 @@ func PlanApp(ctx context.Context, opts Options, query string) (Plan, error) {
 			})
 		}
 
-		sysLD, _ := filepath.Glob(filepath.Join(o.SystemLibraryDir, "LaunchDaemons", "*"+bid+"*.plist"))
-		sort.Strings(sysLD)
+		sysLD := matchLaunchdPlists(filepath.Join(o.SystemLibraryDir, "LaunchDaemons"), bid, target, ownerIdx)
 		for _, p := range sysLD {
 			label := macos.ReadLaunchdLabel(ctx, o.Runner, p)
 			addArtifact(Artifact{
@@ -431,7 +471,8 @@ func ExecutePlan(ctx context.Context, opts Options, plan Plan, selectedPaths map
 		return art.Selected
 	}
 
-	// 1. Gracefully quit running app before removing files (live mode only).
+	// 1. Gracefully quit running app before removing files (live mode only), polling up to QuitWaitTimeout.
+	stillRunningAfterQuit := false
 	if plan.RunningProcess {
 		if effectiveDryRun {
 			rep.Warnings = append(rep.Warnings, fmt.Sprintf("dry-run: would quit running process %q via osascript", plan.App.Name))
@@ -440,7 +481,29 @@ func ExecutePlan(ctx context.Context, opts Options, plan Plan, selectedPaths map
 			if _, err := o.Runner.Run(ctx, "osascript", "-e", script); err != nil {
 				rep.Warnings = append(rep.Warnings, fmt.Sprintf("graceful quit of %q failed: %v", plan.App.Name, err))
 			}
+			deadline := time.Now().Add(o.QuitWaitTimeout)
+			for isAppRunning(o.ProcessChecker, plan.App) {
+				if time.Now().After(deadline) {
+					stillRunningAfterQuit = true
+					rep.Warnings = append(rep.Warnings, fmt.Sprintf("process still running after quit timeout (%s); skipping user data artifacts", o.QuitWaitTimeout))
+					break
+				}
+				select {
+				case <-ctx.Done():
+					stillRunningAfterQuit = true
+					rep.Warnings = append(rep.Warnings, "canceled while waiting for process to quit; skipping user data artifacts")
+				case <-time.After(o.QuitPollInterval):
+				}
+				if stillRunningAfterQuit {
+					break
+				}
+			}
 		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		rep.Warnings = append(rep.Warnings, "aborted: "+err.Error())
+		return rep
 	}
 
 	// 2. Bootout selected user LaunchAgents before removing their plists.
@@ -499,18 +562,40 @@ func ExecutePlan(ctx context.Context, opts Options, plan Plan, selectedPaths map
 	}
 
 	// 4. Execute selected artifacts exclusively through safety.Gate.
+	ownerTokens := buildOwnerTokens(plan.App)
 	for _, art := range plan.Artifacts {
+		if err := ctx.Err(); err != nil {
+			rep.Warnings = append(rep.Warnings, "aborted: "+err.Error())
+			return rep
+		}
 		if !isSelected(art) {
 			continue
 		}
 		if art.Kind == "app" && skipAppGate {
 			continue
 		}
+		mode := effectiveMode(art.Mode, o.Purge)
+		// Never permanently purge system-domain files/dirs (except CLI symlinks).
+		if art.Domain == "system" && art.Kind != "cli_symlink" {
+			mode = safety.ModeTrash
+		}
+		if stillRunningAfterQuit && isUserDataKind(art.Kind) {
+			rep.Mutations = append(rep.Mutations, safety.MutationResult{
+				Path:     art.Path,
+				Mode:     mode,
+				Category: art.Kind,
+				Reason:   art.Reason,
+				Bytes:    art.Bytes,
+				Status:   safety.ActionSkipped,
+				Message:  "process still running after quit timeout",
+			})
+			continue
+		}
 		if art.RequiresSudo && !effectiveDryRun && os.Geteuid() != 0 {
 			rep.Warnings = append(rep.Warnings, fmt.Sprintf("skipped privileged item (requires sudo): %s", art.Path))
 			rep.Mutations = append(rep.Mutations, safety.MutationResult{
 				Path:     art.Path,
-				Mode:     effectiveMode(art.Mode, o.Purge),
+				Mode:     mode,
 				Category: art.Kind,
 				Reason:   art.Reason,
 				Bytes:    art.Bytes,
@@ -521,10 +606,11 @@ func ExecutePlan(ctx context.Context, opts Options, plan Plan, selectedPaths map
 		}
 
 		res := gate.Execute(safety.MutationItem{
-			Path:     art.Path,
-			Mode:     effectiveMode(art.Mode, o.Purge),
-			Category: art.Kind,
-			Reason:   art.Reason,
+			Path:        art.Path,
+			Mode:        mode,
+			Category:    art.Kind,
+			Reason:      art.Reason,
+			OwnerTokens: ownerTokens,
 		})
 		rep.Mutations = append(rep.Mutations, res)
 		if res.Status == safety.ActionDeleted || res.Status == safety.ActionTrashed || res.Status == safety.ActionDryRun {
@@ -605,7 +691,10 @@ func resolveTargetApp(ctx context.Context, o Options, apps []macos.AppBundle, qu
 	return macos.AppBundle{}, fmt.Errorf("application not found: %s", query)
 }
 
-func findTeamIDSiblings(ctx context.Context, r macos.Runner, apps []macos.AppBundle, targetPath, teamID string) []string {
+func findTeamIDSiblings(ctx context.Context, r macos.Runner, apps []macos.AppBundle, targetPath, teamID string) (siblings []string, uncertain []string, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	var others []macos.AppBundle
 	cleanTarget := filepath.Clean(targetPath)
 	for _, a := range apps {
@@ -615,10 +704,11 @@ func findTeamIDSiblings(ctx context.Context, r macos.Runner, apps []macos.AppBun
 		others = append(others, a)
 	}
 	if len(others) == 0 {
-		return nil
+		return nil, nil, nil
 	}
 
 	teamIDs := make([]string, len(others))
+	failed := make([]bool, len(others))
 	workers := boundedWorkers(len(others))
 	ch := make(chan int, len(others))
 	var wg sync.WaitGroup
@@ -632,7 +722,12 @@ func findTeamIDSiblings(ctx context.Context, r macos.Runner, apps []macos.AppBun
 					return
 				default:
 				}
-				teamIDs[idx] = macos.QueryCodesignTeamID(ctx, r, others[idx].Path)
+				tid, qerr := macos.QueryCodesignTeamID(ctx, r, others[idx].Path)
+				if qerr != nil {
+					failed[idx] = true
+					continue
+				}
+				teamIDs[idx] = tid
 			}
 		}()
 	}
@@ -642,14 +737,19 @@ func findTeamIDSiblings(ctx context.Context, r macos.Runner, apps []macos.AppBun
 	close(ch)
 	wg.Wait()
 
-	var siblings []string
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	for i, tid := range teamIDs {
-		if tid == teamID {
+		if failed[i] {
+			uncertain = append(uncertain, others[i].Name)
+		} else if tid == teamID {
 			siblings = append(siblings, others[i].Name)
 		}
 	}
 	sort.Strings(siblings)
-	return siblings
+	sort.Strings(uncertain)
+	return siblings, uncertain, nil
 }
 
 func findCLISymlinks(binDirs []string, appPath string) []string {
@@ -702,13 +802,16 @@ func tryAddExisting(base, name, kind, domain string, mode safety.DeleteMode, sud
 	})
 }
 
-func addGlobMatches(pattern, kind, domain string, mode safety.DeleteMode, sudo bool, reason string, add func(Artifact)) {
+func addGlobMatchesFiltered(pattern, kind, domain string, mode safety.DeleteMode, sudo bool, reason string, target macos.AppBundle, idx OwnershipIndex, add func(Artifact)) {
 	matches, err := filepath.Glob(pattern)
 	if err != nil {
 		return
 	}
 	sort.Strings(matches)
 	for _, p := range matches {
+		if _, claimed := idx.ClaimedByOtherApp(filepath.Base(p), target); claimed {
+			continue
+		}
 		add(Artifact{
 			Path:         p,
 			Kind:         kind,
@@ -718,6 +821,15 @@ func addGlobMatches(pattern, kind, domain string, mode safety.DeleteMode, sudo b
 			RequiresSudo: sudo,
 			Reason:       reason,
 		})
+	}
+}
+
+func isUserDataKind(kind string) bool {
+	switch kind {
+	case "support", "container", "group_container", "preferences", "scripts":
+		return true
+	default:
+		return false
 	}
 }
 

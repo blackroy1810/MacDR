@@ -50,11 +50,23 @@ func (f *fakeRunner) recorded() []string {
 }
 
 type fakeProcChecker struct {
+	mu      sync.Mutex
 	running map[string]bool
 }
 
-func (f fakeProcChecker) IsRunning(name string) (bool, error) {
+func (f *fakeProcChecker) IsRunning(name string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return f.running[name], nil
+}
+
+func (f *fakeProcChecker) setRunning(name string, v bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.running == nil {
+		f.running = make(map[string]bool)
+	}
+	f.running[name] = v
 }
 
 func writeFile(t *testing.T, path string, size int) {
@@ -117,6 +129,7 @@ func TestPlanAndExecuteTrashVsPurgeVsDryRun(t *testing.T) {
 	cliLink := filepath.Join(binDir, "demo")
 	_ = os.Symlink(filepath.Join(appPath, "Contents", "MacOS", "DemoApp"), cliLink)
 
+	proc := &fakeProcChecker{running: map[string]bool{"DemoApp": true}}
 	runner := &fakeRunner{
 		fn: func(name string, args ...string) (macos.CmdResult, error) {
 			joined := strings.Join(args, " ")
@@ -129,6 +142,9 @@ func TestPlanAndExecuteTrashVsPurgeVsDryRun(t *testing.T) {
 				if strings.Contains(joined, "DemoApp.app") {
 					return macos.CmdResult{Stderr: "TeamIdentifier=TEAM123\n"}, nil
 				}
+			case "osascript":
+				proc.setRunning("DemoApp", false)
+				return macos.CmdResult{}, nil
 			}
 			return macos.CmdResult{}, nil
 		},
@@ -142,7 +158,9 @@ func TestPlanAndExecuteTrashVsPurgeVsDryRun(t *testing.T) {
 		SystemLibraryDir: sysLib,
 		Config:           config.DefaultConfig(),
 		Runner:           runner,
-		ProcessChecker:   fakeProcChecker{running: map[string]bool{"DemoApp": true}},
+		ProcessChecker:   proc,
+		QuitWaitTimeout:  200 * time.Millisecond,
+		QuitPollInterval: 10 * time.Millisecond,
 	}
 
 	plan, err := PlanApp(context.Background(), opts, "DemoApp")
@@ -211,11 +229,17 @@ func TestPlanAndExecuteTrashVsPurgeVsDryRun(t *testing.T) {
 		t.Fatalf("expected non-zero reclaimed bytes")
 	}
 
-	// 3. Purge mode deletes .app directly instead of moving to Trash.
-	appPath2 := makeApp(t, appDir, "PurgeApp.app")
+	// 3. Purge mode deletes user-domain .app directly, while forcing system-domain .app to Trash-first.
+	userAppDir := filepath.Join(home, "Applications")
+	appPath2 := makeApp(t, userAppDir, "PurgeApp.app")
+	sysAppPath := makeApp(t, appDir, "SysPurgeApp.app")
 	runner2 := &fakeRunner{
 		fn: func(name string, args ...string) (macos.CmdResult, error) {
+			joined := strings.Join(args, " ")
 			if name == "plutil" {
+				if strings.Contains(joined, "SysPurgeApp.app") {
+					return macos.CmdResult{Stdout: plistJSON("com.example.syspurge", "SysPurgeApp", "SysPurgeApp")}, nil
+				}
 				return macos.CmdResult{Stdout: plistJSON("com.example.purge", "PurgeApp", "PurgeApp")}, nil
 			}
 			return macos.CmdResult{}, nil
@@ -223,14 +247,14 @@ func TestPlanAndExecuteTrashVsPurgeVsDryRun(t *testing.T) {
 	}
 	optsPurge := Options{
 		HomeDir:          home,
-		AppDirs:          []string{appDir},
+		AppDirs:          []string{appDir, userAppDir},
 		SystemAppDirs:    []string{filepath.Join(tmp, "SysApps")},
 		BinDirs:          []string{binDir},
 		SystemLibraryDir: sysLib,
 		Config:           config.DefaultConfig(),
 		Runner:           runner2,
 		Purge:            true,
-		ProcessChecker:   fakeProcChecker{},
+		ProcessChecker:   &fakeProcChecker{},
 	}
 	plan2, err := PlanApp(context.Background(), optsPurge, "PurgeApp")
 	if err != nil {
@@ -238,10 +262,22 @@ func TestPlanAndExecuteTrashVsPurgeVsDryRun(t *testing.T) {
 	}
 	ExecutePlan(context.Background(), optsPurge, plan2, nil)
 	if _, err := os.Stat(appPath2); !os.IsNotExist(err) {
-		t.Fatalf("expected PurgeApp deleted")
+		t.Fatalf("expected user-domain PurgeApp deleted")
 	}
 	if _, err := os.Stat(filepath.Join(home, ".Trash", "PurgeApp.app")); !os.IsNotExist(err) {
-		t.Fatalf("purge mode must delete directly, not trash")
+		t.Fatalf("purge mode must delete user-domain app directly, not trash")
+	}
+
+	planSys, err := PlanApp(context.Background(), optsPurge, "SysPurgeApp")
+	if err != nil {
+		t.Fatalf("PlanApp SysPurgeApp failed: %v", err)
+	}
+	ExecutePlan(context.Background(), optsPurge, planSys, nil)
+	if _, err := os.Stat(sysAppPath); !os.IsNotExist(err) {
+		t.Fatalf("expected system-domain SysPurgeApp moved out of appDir")
+	}
+	if _, err := os.Stat(filepath.Join(home, ".Trash", "SysPurgeApp.app")); err != nil {
+		t.Fatalf("system-domain artifact must be forced to Trash even when --purge is set: %v", err)
 	}
 }
 
@@ -280,7 +316,7 @@ func TestTeamIDSiblingProtectsGroupContainer(t *testing.T) {
 		SystemLibraryDir: filepath.Join(tmp, "Library"),
 		Config:           config.DefaultConfig(),
 		Runner:           runner,
-		ProcessChecker:   fakeProcChecker{},
+		ProcessChecker:   &fakeProcChecker{},
 	}
 
 	plan, err := PlanApp(context.Background(), opts, "SuiteA")
@@ -354,7 +390,7 @@ func TestSharedGuardsDoubleLockGarageBandLogicPro(t *testing.T) {
 		SystemLibraryDir: sysLib,
 		Config:           cfg,
 		Runner:           runner,
-		ProcessChecker:   fakeProcChecker{},
+		ProcessChecker:   &fakeProcChecker{},
 	}
 
 	plan, err := PlanApp(context.Background(), opts, "GarageBand")
@@ -388,6 +424,50 @@ func TestSharedGuardsDoubleLockGarageBandLogicPro(t *testing.T) {
 	}
 	if _, err := os.Stat(instLib); err != nil {
 		t.Fatalf("Instrument Library must still exist: %v", err)
+	}
+
+	// ExecutePlan dry-run must allow Learn to Play via parent Application Support OwnerTokens match.
+	dryOpts := opts
+	dryOpts.DryRun = true
+	dryRep := ExecutePlan(context.Background(), dryOpts, plan, map[string]bool{safeSibling: true})
+	var drySafe *safety.MutationResult
+	for i := range dryRep.Mutations {
+		if dryRep.Mutations[i].Path == safeSibling {
+			drySafe = &dryRep.Mutations[i]
+		}
+	}
+	if drySafe == nil || drySafe.Status != safety.ActionDryRun {
+		t.Fatalf("expected dry-run ActionDryRun for safe sibling %s, got %+v", safeSibling, dryRep.Mutations)
+	}
+
+	// ExecutePlan live (non-root test clears RequiresSudo on the safe sibling copy) must trash Learn to Play
+	// while keeping Instrument Library and Apple Loops untouched.
+	livePlan := plan
+	livePlan.Artifacts = make([]Artifact, len(plan.Artifacts))
+	copy(livePlan.Artifacts, plan.Artifacts)
+	for i := range livePlan.Artifacts {
+		if livePlan.Artifacts[i].Path == safeSibling {
+			livePlan.Artifacts[i].RequiresSudo = false
+		}
+	}
+	liveRep := ExecutePlan(context.Background(), opts, livePlan, map[string]bool{safeSibling: true})
+	var liveSafe *safety.MutationResult
+	for i := range liveRep.Mutations {
+		if liveRep.Mutations[i].Path == safeSibling {
+			liveSafe = &liveRep.Mutations[i]
+		}
+	}
+	if liveSafe == nil || liveSafe.Status != safety.ActionTrashed {
+		t.Fatalf("expected live ActionTrashed for safe sibling %s, got %+v", safeSibling, liveRep.Mutations)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".Trash", "Learn to Play")); err != nil {
+		t.Fatalf("expected Learn to Play moved to Trash: %v", err)
+	}
+	if _, err := os.Stat(instLib); err != nil {
+		t.Fatalf("Instrument Library must remain untouched: %v", err)
+	}
+	if _, err := os.Stat(appleLoops); err != nil {
+		t.Fatalf("Apple Loops must remain untouched: %v", err)
 	}
 }
 
@@ -432,9 +512,12 @@ func TestBrewCaskLaunchdBootoutAndPkgReceipts(t *testing.T) {
 				if strings.Contains(joined, "--pkg-info") {
 					return macos.CmdResult{Stdout: "volume: /\nlocation: \n"}, nil
 				}
-				if strings.Contains(joined, "--files") {
+				if strings.Contains(joined, "--only-files --files") {
 					rel := strings.TrimPrefix(pkgHelper, "/")
 					return macos.CmdResult{Stdout: rel + "\n"}, nil
+				}
+				if strings.Contains(joined, "--only-dirs --files") {
+					return macos.CmdResult{Stdout: "Library\nLibrary/Audio\nusr\nusr/local\nusr/local/bin\n"}, nil
 				}
 			case "launchctl":
 				return macos.CmdResult{}, nil
@@ -451,7 +534,7 @@ func TestBrewCaskLaunchdBootoutAndPkgReceipts(t *testing.T) {
 		SystemLibraryDir: filepath.Join(tmp, "Library"),
 		Config:           config.DefaultConfig(),
 		Runner:           runner,
-		ProcessChecker:   fakeProcChecker{},
+		ProcessChecker:   &fakeProcChecker{},
 	}
 
 	plan, err := PlanApp(context.Background(), opts, "com.example.tool")
@@ -463,6 +546,23 @@ func TestBrewCaskLaunchdBootoutAndPkgReceipts(t *testing.T) {
 	}
 	if len(plan.PkgReceipts) != 1 || plan.PkgReceipts[0] != "com.example.tool.pkg" {
 		t.Fatalf("unexpected pkg receipts: %+v", plan.PkgReceipts)
+	}
+	foundPkgHelper := false
+	for _, a := range plan.Artifacts {
+		for _, bad := range []string{"/Library", "/Library/Audio", "/usr", "/usr/local", "/usr/local/bin"} {
+			if a.Path == bad {
+				t.Fatalf("shared BOM ancestor leaked into plan.Artifacts: %+v", a)
+			}
+		}
+		if a.Kind == "pkg_file" && a.Selected {
+			t.Fatalf("pkg_file must default to Selected=false: %+v", a)
+		}
+		if a.Path == pkgHelper && a.Kind == "pkg_file" {
+			foundPkgHelper = true
+		}
+	}
+	if !foundPkgHelper {
+		t.Fatalf("expected leaf pkg_file %s in plan.Artifacts: %+v", pkgHelper, plan.Artifacts)
 	}
 
 	rep := ExecutePlan(context.Background(), opts, plan, nil)
@@ -580,11 +680,252 @@ func TestScanAndExecuteOrphans(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(home, ".Trash", "GhostLegacyApp")); err != nil {
 		t.Fatalf("expected orphan support dir in Trash: %v", err)
 	}
+	if _, err := os.Stat(filepath.Join(home, ".Trash", "com.ghost.legacy")); err != nil {
+		t.Fatalf("expected orphan cache moved to Trash by default: %v", err)
+	}
 	if _, err := os.Stat(orphanCache); !os.IsNotExist(err) {
-		t.Fatalf("expected orphan cache deleted directly")
+		t.Fatalf("expected orphan cache moved out of Caches")
 	}
 	if _, err := os.Stat(orphanPlist); err != nil {
 		t.Fatalf("unselected orphan plist must remain intact: %v", err)
+	}
+}
+
+func TestSiblingPrefixCollisionChromeVsCanary(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	appDir := filepath.Join(tmp, "Applications")
+
+	makeApp(t, appDir, "Google Chrome.app")
+	canaryApp := makeApp(t, appDir, "Google Chrome Canary.app")
+
+	chromePref := filepath.Join(home, "Library", "Preferences", "com.google.Chrome.plist")
+	canaryPref := filepath.Join(home, "Library", "Preferences", "com.google.Chrome.canary.plist")
+	canaryCache := filepath.Join(home, "Library", "Caches", "com.google.Chrome.canary")
+	canaryAgent := filepath.Join(home, "Library", "LaunchAgents", "com.google.Chrome.canary.agent.plist")
+	canaryDashAgent := filepath.Join(home, "Library", "LaunchAgents", "com.google.Chrome.canary-helper.plist")
+	canaryPkgHelper := filepath.Join(tmp, "Library", "Google", "CanaryHelper")
+	canaryInsideFile := filepath.Join(canaryApp, "Contents", "Info.plist")
+	chromeAgent := filepath.Join(home, "Library", "LaunchAgents", "com.google.Chrome.keystone.plist")
+	writeFile(t, chromePref, 128)
+	writeFile(t, canaryPref, 128)
+	writeFile(t, filepath.Join(canaryCache, "c.bin"), 256)
+	writeFile(t, canaryAgent, 128)
+	writeFile(t, canaryDashAgent, 128)
+	writeFile(t, canaryPkgHelper, 256)
+	writeFile(t, chromeAgent, 128)
+
+	runner := &fakeRunner{
+		fn: func(name string, args ...string) (macos.CmdResult, error) {
+			joined := strings.Join(args, " ")
+			switch name {
+			case "plutil":
+				if strings.Contains(joined, "Google Chrome Canary.app") {
+					return macos.CmdResult{Stdout: plistJSON("com.google.Chrome.canary", "Google Chrome Canary", "Google Chrome Canary")}, nil
+				}
+				if strings.Contains(joined, "Google Chrome.app") {
+					return macos.CmdResult{Stdout: plistJSON("com.google.Chrome", "Google Chrome", "Google Chrome")}, nil
+				}
+				if strings.Contains(joined, "keystone.plist") {
+					return macos.CmdResult{Stdout: `{"Label":"com.google.Chrome.keystone"}`}, nil
+				}
+			case "pkgutil":
+				if joined == "--pkgs" {
+					return macos.CmdResult{Stdout: "com.google.Chrome.canary.pkg\n"}, nil
+				}
+				if strings.Contains(joined, "--pkg-info") {
+					return macos.CmdResult{Stdout: "volume: /\nlocation: \n"}, nil
+				}
+				if strings.Contains(joined, "--only-files --files") {
+					return macos.CmdResult{Stdout: strings.TrimPrefix(canaryInsideFile, "/") + "\n" + strings.TrimPrefix(canaryPkgHelper, "/") + "\n"}, nil
+				}
+				if strings.Contains(joined, "--only-dirs --files") {
+					return macos.CmdResult{Stdout: "Library\nLibrary/Google\n"}, nil
+				}
+			}
+			return macos.CmdResult{}, nil
+		},
+	}
+
+	opts := Options{
+		HomeDir:          home,
+		AppDirs:          []string{appDir},
+		SystemAppDirs:    []string{filepath.Join(tmp, "SysApps")},
+		SystemLibraryDir: filepath.Join(tmp, "Library"),
+		Config:           config.DefaultConfig(),
+		Runner:           runner,
+		ProcessChecker:   &fakeProcChecker{},
+	}
+
+	plan, err := PlanApp(context.Background(), opts, "com.google.Chrome")
+	if err != nil {
+		t.Fatalf("PlanApp failed: %v", err)
+	}
+	if len(plan.PkgReceipts) != 0 {
+		t.Fatalf("Chrome plan must NOT adopt Canary pkgutil receipt: %+v", plan.PkgReceipts)
+	}
+	foundChromePref := false
+	foundChromeAgent := false
+	for _, a := range plan.Artifacts {
+		if a.Path == canaryPref || a.Path == canaryCache || a.Path == canaryAgent ||
+			a.Path == canaryDashAgent || a.Path == canaryPkgHelper || a.Path == canaryInsideFile {
+			t.Fatalf("Canary artifact leaked into Chrome uninstall plan: %+v", a)
+		}
+		if a.Path == chromePref {
+			foundChromePref = true
+		}
+		if a.Path == chromeAgent {
+			foundChromeAgent = true
+		}
+	}
+	if !foundChromePref || !foundChromeAgent {
+		t.Fatalf("expected Chrome's own pref and agent in plan, got %+v", plan.Artifacts)
+	}
+}
+
+func TestTeamIDCodesignFailureFailsClosed(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	appDir := filepath.Join(tmp, "Applications")
+
+	makeApp(t, appDir, "AppA.app")
+	makeApp(t, appDir, "AppB.app")
+	gcPath := filepath.Join(home, "Library", "Group Containers", "TEAM999.group.demo")
+	writeFile(t, filepath.Join(gcPath, "db"), 4096)
+
+	runner := &fakeRunner{
+		fn: func(name string, args ...string) (macos.CmdResult, error) {
+			joined := strings.Join(args, " ")
+			switch name {
+			case "plutil":
+				if strings.Contains(joined, "AppA.app") {
+					return macos.CmdResult{Stdout: plistJSON("com.demo.a", "AppA", "AppA")}, nil
+				}
+				if strings.Contains(joined, "AppB.app") {
+					return macos.CmdResult{Stdout: plistJSON("com.demo.b", "AppB", "AppB")}, nil
+				}
+			case "codesign":
+				if strings.Contains(joined, "AppA.app") {
+					return macos.CmdResult{Stderr: "TeamIdentifier=TEAM999\n"}, nil
+				}
+				return macos.CmdResult{Stderr: "codesign timed out"}, errors.New("exit 1")
+			}
+			return macos.CmdResult{}, nil
+		},
+	}
+
+	opts := Options{
+		HomeDir:          home,
+		AppDirs:          []string{appDir},
+		SystemAppDirs:    []string{filepath.Join(tmp, "SysApps")},
+		SystemLibraryDir: filepath.Join(tmp, "Library"),
+		Config:           config.DefaultConfig(),
+		Runner:           runner,
+		ProcessChecker:   &fakeProcChecker{},
+	}
+
+	plan, err := PlanApp(context.Background(), opts, "AppA")
+	if err != nil {
+		t.Fatalf("PlanApp failed: %v", err)
+	}
+	for _, a := range plan.Artifacts {
+		if a.Path == gcPath {
+			t.Fatalf("Group Container must NOT be in Artifacts when sibling codesign failed")
+		}
+	}
+	foundUncertain := false
+	for _, p := range plan.Protected {
+		if p.Path == gcPath && p.GuardSource == "team_id_uncertain" {
+			foundUncertain = true
+		}
+	}
+	if !foundUncertain {
+		t.Fatalf("expected team_id_uncertain protection for %s, got %+v", gcPath, plan.Protected)
+	}
+}
+
+func TestNestedSubfolderAppNotFlaggedAsOrphan(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	appDir := filepath.Join(tmp, "Applications")
+
+	makeApp(t, filepath.Join(appDir, "Python 3.14"), "IDLE.app")
+	idlePref := filepath.Join(home, "Library", "Preferences", "org.python.IDLE.plist")
+	idleSup := filepath.Join(home, "Library", "Application Support", "IDLE")
+	writeFile(t, idlePref, 128)
+	writeFile(t, filepath.Join(idleSup, "recent.txt"), 128)
+
+	runner := &fakeRunner{
+		fn: func(name string, args ...string) (macos.CmdResult, error) {
+			if name == "plutil" && strings.Contains(strings.Join(args, " "), "IDLE.app") {
+				return macos.CmdResult{Stdout: plistJSON("org.python.IDLE", "IDLE", "Python")}, nil
+			}
+			return macos.CmdResult{}, nil
+		},
+	}
+
+	rep := ScanOrphans(context.Background(), Options{
+		HomeDir:       home,
+		AppDirs:       []string{appDir},
+		SystemAppDirs: []string{filepath.Join(tmp, "SysApps")},
+		Config:        config.DefaultConfig(),
+		Runner:        runner,
+	})
+	if rep.ScannedApps != 1 {
+		t.Fatalf("expected nested IDLE.app to be scanned, got ScannedApps=%d", rep.ScannedApps)
+	}
+	for _, o := range rep.Orphans {
+		if o.Path == idlePref || o.Path == idleSup {
+			t.Fatalf("nested app artifact falsely flagged as orphan: %+v", o)
+		}
+	}
+}
+
+func TestQuitTimeoutSkipsDataArtifacts(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	appDir := filepath.Join(tmp, "Applications")
+
+	makeApp(t, appDir, "StubbornApp.app")
+	supPath := filepath.Join(home, "Library", "Application Support", "StubbornApp")
+	writeFile(t, filepath.Join(supPath, "state.db"), 2048)
+
+	runner := &fakeRunner{
+		fn: func(name string, args ...string) (macos.CmdResult, error) {
+			if name == "plutil" {
+				return macos.CmdResult{Stdout: plistJSON("com.example.stubborn", "StubbornApp", "StubbornApp")}, nil
+			}
+			return macos.CmdResult{}, nil
+		},
+	}
+	opts := Options{
+		HomeDir:          home,
+		AppDirs:          []string{appDir},
+		SystemAppDirs:    []string{filepath.Join(tmp, "SysApps")},
+		SystemLibraryDir: filepath.Join(tmp, "Library"),
+		Config:           config.DefaultConfig(),
+		Runner:           runner,
+		ProcessChecker:   &fakeProcChecker{running: map[string]bool{"StubbornApp": true}},
+		QuitWaitTimeout:  10 * time.Millisecond,
+		QuitPollInterval: 2 * time.Millisecond,
+	}
+
+	plan, err := PlanApp(context.Background(), opts, "StubbornApp")
+	if err != nil {
+		t.Fatalf("PlanApp failed: %v", err)
+	}
+	rep := ExecutePlan(context.Background(), opts, plan, nil)
+	if _, err := os.Stat(supPath); err != nil {
+		t.Fatalf("Application Support must remain untouched when app does not quit: %v", err)
+	}
+	foundSkip := false
+	for _, m := range rep.Mutations {
+		if m.Path == supPath && m.Status == safety.ActionSkipped && strings.Contains(m.Message, "quit timeout") {
+			foundSkip = true
+		}
+	}
+	if !foundSkip {
+		t.Fatalf("expected skip mutation for %s due to quit timeout, got %+v", supPath, rep.Mutations)
 	}
 }
 

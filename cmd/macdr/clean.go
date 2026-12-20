@@ -6,6 +6,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"macdr/internal/clean"
+	"macdr/internal/safety"
 	"macdr/internal/types"
 	"macdr/internal/ui"
 )
@@ -32,6 +33,10 @@ func newCleanCmd(gf *globalFlags) *cobra.Command {
 					return promptConfirm(os.Stdin, os.Stderr, prompt)
 				}
 			}
+			gate, err := safety.NewGate(gf.dryRun)
+			if err != nil {
+				return err
+			}
 			rep, err := clean.Run(cmd.Context(), clean.Options{
 				DryRun:          gf.dryRun,
 				IncludeProjects: includeProjects,
@@ -40,6 +45,7 @@ func newCleanCmd(gf *globalFlags) *cobra.Command {
 				Yes:             yes,
 				StaleDays:       staleDays,
 				Config:          cfg,
+				Gate:            gate,
 				ConfirmFn:       confirmFn,
 			})
 			if err != nil {

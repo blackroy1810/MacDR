@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 
+	"macdr/internal/config"
 	"macdr/internal/macos"
 	"macdr/internal/safety"
 )
@@ -64,11 +65,11 @@ type orphanScanDir struct {
 
 var orphanScanDirs = []orphanScanDir{
 	{rel: "Application Support", mode: safety.ModeTrash},
-	{rel: "Caches", mode: safety.ModeDirect},
+	{rel: "Caches", mode: safety.ModeTrash},
 	{rel: "Containers", mode: safety.ModeTrash},
 	{rel: "Preferences", mode: safety.ModeTrash, stripExt: ".plist", plistOnly: true},
-	{rel: "Saved Application State", mode: safety.ModeDirect, stripExt: ".savedState"},
-	{rel: "HTTPStorages", mode: safety.ModeDirect, stripExt: ".binarycookies"},
+	{rel: "Saved Application State", mode: safety.ModeTrash, stripExt: ".savedState"},
+	{rel: "HTTPStorages", mode: safety.ModeTrash, stripExt: ".binarycookies"},
 }
 
 type appIndex struct {
@@ -79,11 +80,14 @@ type appIndex struct {
 }
 
 func buildAppIndex(apps []macos.AppBundle, ignoreNames []string) appIndex {
+	mergedIgnores := make([]string, 0, len(ignoreNames)+len(config.BuiltinProtectedOrphanNames()))
+	mergedIgnores = append(mergedIgnores, config.BuiltinProtectedOrphanNames()...)
+	mergedIgnores = append(mergedIgnores, ignoreNames...)
 	idx := appIndex{
 		exact:   make(map[string]bool),
 		compact: make(map[string]bool),
 		vendors: make(map[string]bool),
-		ignores: buildIgnoreSet(ignoreNames),
+		ignores: buildIgnoreSet(mergedIgnores),
 	}
 
 	addToken := func(raw string) {

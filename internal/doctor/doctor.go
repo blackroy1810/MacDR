@@ -92,7 +92,7 @@ func (o *Options) withDefaults() Options {
 		out.Runner = macos.ExecRunner{}
 	}
 	if out.HomeDir == "" {
-		if h, err := os.UserHomeDir(); err == nil {
+		if h, err := config.ResolveUserHome(); err == nil {
 			out.HomeDir = filepath.Clean(h)
 		}
 	} else {

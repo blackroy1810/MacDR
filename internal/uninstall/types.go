@@ -24,12 +24,14 @@ type Options struct {
 	Runner           macos.Runner
 	Gate             *safety.Gate
 	ProcessChecker   safety.ProcessChecker
+	QuitWaitTimeout  time.Duration
+	QuitPollInterval time.Duration
 }
 
 func (o *Options) withDefaults() Options {
 	out := *o
 	if out.HomeDir == "" {
-		if h, err := os.UserHomeDir(); err == nil {
+		if h, err := config.ResolveUserHome(); err == nil {
 			out.HomeDir = filepath.Clean(h)
 		}
 	} else {
@@ -65,6 +67,12 @@ func (o *Options) withDefaults() Options {
 			out.ProcessChecker = safety.PgrepChecker{}
 		}
 	}
+	if out.QuitWaitTimeout <= 0 {
+		out.QuitWaitTimeout = 5 * time.Second
+	}
+	if out.QuitPollInterval <= 0 {
+		out.QuitPollInterval = 200 * time.Millisecond
+	}
 	return out
 }
 
@@ -88,6 +96,7 @@ func (o Options) makeGate(dryRun bool, extraBlocked []string) safety.Gate {
 		gate = safety.Gate{
 			HomeDir:        o.HomeDir,
 			TrashDir:       filepath.Join(o.HomeDir, ".Trash"),
+			UseNativeTrash: os.Geteuid() != 0 && isRealUserHome(o.HomeDir),
 			ProcessChecker: o.ProcessChecker,
 			Now:            time.Now,
 		}
@@ -182,4 +191,15 @@ func isSubpath(child, parent string) bool {
 		return strings.HasPrefix(c, p) && c != p
 	}
 	return strings.HasPrefix(c, p+string(os.PathSeparator))
+}
+
+func isRealUserHome(homeDir string) bool {
+	if strings.TrimSpace(homeDir) == "" {
+		return false
+	}
+	realHome, err := config.ResolveUserHome()
+	if err != nil {
+		return false
+	}
+	return filepath.Clean(homeDir) == filepath.Clean(realHome)
 }

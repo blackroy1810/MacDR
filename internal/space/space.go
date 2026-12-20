@@ -66,7 +66,7 @@ func Analyze(ctx context.Context, opts Options) (Report, error) {
 		opts.TopN = defaultTopN
 	}
 	if opts.HomeDir == "" {
-		if h, err := os.UserHomeDir(); err == nil {
+		if h, err := config.ResolveUserHome(); err == nil {
 			opts.HomeDir = filepath.Clean(h)
 		}
 	} else {
