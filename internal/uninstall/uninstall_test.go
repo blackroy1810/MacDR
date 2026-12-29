@@ -938,3 +938,233 @@ func TestRejectSystemAppUninstall(t *testing.T) {
 		t.Fatalf("expected SIP rejection error, got %v", err)
 	}
 }
+
+func TestResolveDuplicateAppNamesReportsBothPaths(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	userApps := filepath.Join(home, "Applications")
+
+	outerApp := makeApp(t, filepath.Join(userApps, "CrossOver"), "Loxone Config.app")
+	innerApp := makeApp(t, filepath.Join(userApps, "CrossOver", "Loxone", "LoxoneConfig"), "Loxone Config.app")
+
+	runner := &fakeRunner{
+		fn: func(name string, args ...string) (macos.CmdResult, error) {
+			if name == "plutil" {
+				joined := strings.Join(args, " ")
+				if strings.Contains(joined, innerApp) {
+					return macos.CmdResult{Stdout: plistJSON("com.codeweavers.helper.inner", "Loxone Config", "Menu Helper")}, nil
+				}
+				return macos.CmdResult{Stdout: plistJSON("com.codeweavers.helper.outer", "Loxone Config", "Menu Helper")}, nil
+			}
+			return macos.CmdResult{}, nil
+		},
+	}
+
+	opts := Options{
+		HomeDir:          home,
+		AppDirs:          []string{userApps},
+		SystemAppDirs:    []string{filepath.Join(tmp, "SysApps")},
+		SystemLibraryDir: filepath.Join(tmp, "Library"),
+		Config:           config.DefaultConfig(),
+		Runner:           runner,
+		ProcessChecker:   &fakeProcChecker{},
+	}
+
+	_, err := PlanApp(context.Background(), opts, "Loxone Config")
+	if err == nil {
+		t.Fatalf("expected ambiguity error for duplicate name")
+	}
+	if !strings.Contains(err.Error(), outerApp) || !strings.Contains(err.Error(), innerApp) {
+		t.Fatalf("expected both paths in ambiguity error, got: %v", err)
+	}
+
+	plan, err := PlanApp(context.Background(), opts, innerApp)
+	if err != nil {
+		t.Fatalf("expected exact path resolution to succeed, got: %v", err)
+	}
+	if filepath.Clean(plan.App.Path) != filepath.Clean(innerApp) {
+		t.Fatalf("resolved wrong app: got %q want %q", plan.App.Path, innerApp)
+	}
+}
+
+func TestEmptyWrapperDirCleanup(t *testing.T) {
+	t.Run("nested empty with DS_Store trashes top wrapper dir", func(t *testing.T) {
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		userApps := filepath.Join(home, "Applications")
+		wrapper := filepath.Join(userApps, "CrossOver")
+		appPath := makeApp(t, filepath.Join(wrapper, "Loxone", "LoxoneConfig"), "Web.app")
+		writeFile(t, filepath.Join(wrapper, ".DS_Store"), 16)
+
+		opts := Options{
+			HomeDir:          home,
+			AppDirs:          []string{userApps},
+			SystemAppDirs:    []string{filepath.Join(tmp, "SysApps")},
+			SystemLibraryDir: filepath.Join(tmp, "Library"),
+			Config:           config.DefaultConfig(),
+			Runner:           &fakeRunner{},
+			ProcessChecker:   &fakeProcChecker{},
+		}
+		plan, err := PlanApp(context.Background(), opts, appPath)
+		if err != nil {
+			t.Fatalf("PlanApp failed: %v", err)
+		}
+
+		// Dry-run must report empty_wrapper_dir without touching disk.
+		dryOpts := opts
+		dryOpts.DryRun = true
+		dryRep := ExecutePlan(context.Background(), dryOpts, plan, nil)
+		foundDry := false
+		for _, m := range dryRep.Mutations {
+			if m.Category == "empty_wrapper_dir" && m.Path == wrapper && m.Status == safety.ActionDryRun {
+				foundDry = true
+			}
+		}
+		if !foundDry {
+			t.Fatalf("expected dry-run empty_wrapper_dir for %s, got %+v", wrapper, dryRep.Mutations)
+		}
+		if _, err := os.Stat(wrapper); err != nil {
+			t.Fatalf("dry-run must not remove wrapper dir: %v", err)
+		}
+
+		// Live execution moves CrossOver wrapper dir to Trash and leaves ~/Applications intact.
+		rep := ExecutePlan(context.Background(), opts, plan, nil)
+		foundTrash := false
+		for _, m := range rep.Mutations {
+			if m.Category == "empty_wrapper_dir" && m.Path == wrapper && m.Status == safety.ActionTrashed {
+				foundTrash = true
+			}
+		}
+		if !foundTrash {
+			t.Fatalf("expected trashed empty_wrapper_dir for %s, got %+v", wrapper, rep.Mutations)
+		}
+		if _, err := os.Stat(wrapper); !os.IsNotExist(err) {
+			t.Fatalf("expected wrapper dir moved to Trash")
+		}
+		if _, err := os.Stat(userApps); err != nil {
+			t.Fatalf("user Applications root must remain intact: %v", err)
+		}
+	})
+
+	t.Run("sibling file prevents wrapper dir removal", func(t *testing.T) {
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		userApps := filepath.Join(home, "Applications")
+		wrapper := filepath.Join(userApps, "Python 3.14")
+		appPath := makeApp(t, wrapper, "IDLE.app")
+		writeFile(t, filepath.Join(wrapper, "Install Certificates.command"), 64)
+
+		opts := Options{
+			HomeDir:          home,
+			AppDirs:          []string{userApps},
+			SystemAppDirs:    []string{filepath.Join(tmp, "SysApps")},
+			SystemLibraryDir: filepath.Join(tmp, "Library"),
+			Config:           config.DefaultConfig(),
+			Runner:           &fakeRunner{},
+			ProcessChecker:   &fakeProcChecker{},
+		}
+		plan, err := PlanApp(context.Background(), opts, appPath)
+		if err != nil {
+			t.Fatalf("PlanApp failed: %v", err)
+		}
+		rep := ExecutePlan(context.Background(), opts, plan, nil)
+		for _, m := range rep.Mutations {
+			if m.Category == "empty_wrapper_dir" {
+				t.Fatalf("must not remove wrapper dir when sibling file exists: %+v", m)
+			}
+		}
+		if _, err := os.Stat(wrapper); err != nil {
+			t.Fatalf("wrapper dir must remain intact: %v", err)
+		}
+	})
+
+	t.Run("direct child of AppDirs never removes root", func(t *testing.T) {
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		userApps := filepath.Join(home, "Applications")
+		appPath := makeApp(t, userApps, "Solo.app")
+
+		opts := Options{
+			HomeDir:          home,
+			AppDirs:          []string{userApps},
+			SystemAppDirs:    []string{filepath.Join(tmp, "SysApps")},
+			SystemLibraryDir: filepath.Join(tmp, "Library"),
+			Config:           config.DefaultConfig(),
+			Runner:           &fakeRunner{},
+			ProcessChecker:   &fakeProcChecker{},
+		}
+		plan, err := PlanApp(context.Background(), opts, appPath)
+		if err != nil {
+			t.Fatalf("PlanApp failed: %v", err)
+		}
+		rep := ExecutePlan(context.Background(), opts, plan, nil)
+		for _, m := range rep.Mutations {
+			if m.Category == "empty_wrapper_dir" {
+				t.Fatalf("must never remove AppDirs root: %+v", m)
+			}
+		}
+		if _, err := os.Stat(userApps); err != nil {
+			t.Fatalf("AppDirs root must remain intact: %v", err)
+		}
+	})
+}
+
+func TestPkgForgetRequiresAppSelected(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	appDir := filepath.Join(tmp, "Applications")
+	appPath := makeApp(t, appDir, "PkgApp.app")
+	cacheDir := filepath.Join(home, "Library", "Caches", "com.example.pkgapp")
+	writeFile(t, filepath.Join(cacheDir, "data.bin"), 256)
+
+	runner := &fakeRunner{
+		fn: func(name string, args ...string) (macos.CmdResult, error) {
+			joined := strings.Join(args, " ")
+			if name == "plutil" {
+				return macos.CmdResult{Stdout: plistJSON("com.example.pkgapp", "PkgApp", "PkgApp")}, nil
+			}
+			if name == "pkgutil" && joined == "--pkgs" {
+				return macos.CmdResult{Stdout: "com.example.pkgapp.pkg\n"}, nil
+			}
+			if name == "pkgutil" && strings.Contains(joined, "--pkg-info") {
+				return macos.CmdResult{Stdout: "volume: /\nlocation: \n"}, nil
+			}
+			return macos.CmdResult{}, nil
+		},
+	}
+
+	opts := Options{
+		HomeDir:          home,
+		AppDirs:          []string{appDir},
+		SystemAppDirs:    []string{filepath.Join(tmp, "SysApps")},
+		SystemLibraryDir: filepath.Join(tmp, "Library"),
+		Config:           config.DefaultConfig(),
+		Runner:           runner,
+		ProcessChecker:   &fakeProcChecker{},
+	}
+	plan, err := PlanApp(context.Background(), opts, appPath)
+	if err != nil {
+		t.Fatalf("PlanApp failed: %v", err)
+	}
+	if len(plan.PkgReceipts) != 1 {
+		t.Fatalf("expected 1 pkg receipt, got %+v", plan.PkgReceipts)
+	}
+
+	// Partial selection (cache only, app NOT selected) -> must NOT forget pkg receipts (dry-run or live).
+	dryOpts := opts
+	dryOpts.DryRun = true
+	dryPartial := ExecutePlan(context.Background(), dryOpts, plan, map[string]bool{cacheDir: true})
+	if len(dryPartial.PkgForgetActions) != 0 {
+		t.Fatalf("expected no PkgForgetActions for partial dry-run, got %+v", dryPartial.PkgForgetActions)
+	}
+	livePartial := ExecutePlan(context.Background(), opts, plan, map[string]bool{cacheDir: true})
+	if len(livePartial.PkgForgetActions) != 0 {
+		t.Fatalf("expected no PkgForgetActions for partial live run, got %+v", livePartial.PkgForgetActions)
+	}
+
+	// Full selection (includes app) -> PkgForgetActions executes normally.
+	full := ExecutePlan(context.Background(), dryOpts, plan, nil)
+	if len(full.PkgForgetActions) != 1 {
+		t.Fatalf("expected 1 PkgForgetAction when app is selected, got %+v", full.PkgForgetActions)
+	}
+}

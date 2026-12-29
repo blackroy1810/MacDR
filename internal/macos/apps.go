@@ -113,9 +113,9 @@ var skipRecurseBundleExts = map[string]bool{
 	".appex":       true,
 }
 
-// DiscoverApps enumerates `.app` bundles across searchDirs up to depth 3 without traversing symlinks or bundles.
+// DiscoverApps enumerates `.app` bundles across searchDirs up to depth 5 without traversing symlinks or bundles.
 func DiscoverApps(ctx context.Context, r Runner, searchDirs []string, includeCodesign bool) []AppBundle {
-	const maxDepth = 3
+	const maxDepth = 5
 	seen := make(map[string]bool)
 	var out []AppBundle
 

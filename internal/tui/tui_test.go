@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 
 	"macdr/internal/macos"
 	"macdr/internal/space"
@@ -205,5 +206,101 @@ func TestIsTTYRejectsDevNullAndRegularFile(t *testing.T) {
 	}
 	if IsTTY(nil) {
 		t.Fatalf("IsTTY(nil) must return false")
+	}
+}
+
+func TestPickerDuplicateNamesShowLocationHintsAndPath(t *testing.T) {
+	apps := []macos.AppBundle{
+		{
+			Name:     "Loxone Config",
+			BundleID: "com.codeweavers.CrossOverHelper.A",
+			Path:     "/Users/demo/Applications/CrossOver/Loxone Config.app",
+			Bytes:    350_000,
+		},
+		{
+			Name:     "Loxone Config",
+			BundleID: "com.codeweavers.CrossOverHelper.B",
+			Path:     "/Users/demo/Applications/CrossOver/Loxone/LoxoneConfig/Loxone Config.app",
+			Bytes:    300_000,
+		},
+		{
+			Name:     "IDLE",
+			BundleID: "org.python.IDLE",
+			Path:     "/Applications/Python 3.14/IDLE.app",
+			Bytes:    200_000,
+		},
+	}
+	m := NewPickerModel(apps)
+	view := m.View()
+	if !strings.Contains(view, "~/Applications/CrossOver") {
+		t.Fatalf("expected location hint for first duplicate app in view:\n%s", view)
+	}
+	if !strings.Contains(view, "~/Applications/CrossOver/Loxone/LoxoneConfig") {
+		t.Fatalf("expected location hint for second duplicate app in view:\n%s", view)
+	}
+	if !strings.Contains(view, "/Users/demo/Applications/CrossOver/Loxone Config.app") {
+		t.Fatalf("expected full path on highlighted row in view:\n%s", view)
+	}
+	// Unique app name should not get duplicate-name location hint.
+	if strings.Contains(view, "(Python 3.14)") {
+		t.Fatalf("did not expect duplicate location hint for unique app IDLE:\n%s", view)
+	}
+}
+
+func TestPickerWrapsLongPathAndBundleIDWithinTerminalWidth(t *testing.T) {
+	longID := "com.codeweavers.CrossOverHelper.3A72086B5FA91B9AD11506F19D76E057.3FC8E367A0C17C144301DC511C069A11"
+	longPath := "/Users/demo/Applications/CrossOver/Loxone/LoxoneConfig/卸载Loxone Config.app"
+	apps := []macos.AppBundle{
+		{
+			Name:     "卸载Loxone Config",
+			BundleID: longID,
+			Path:     longPath,
+			Bytes:    389_100,
+		},
+	}
+	m := NewPickerModel(apps)
+	nm, cmd := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	if cmd == nil {
+		t.Fatalf("expected tea.ClearScreen command on WindowSizeMsg")
+	}
+	m = nm.(PickerModel)
+	view := m.View()
+	lines := strings.Split(view, "\n")
+	if len(lines) > 30 {
+		t.Fatalf("expected total lines <= 30, got %d", len(lines))
+	}
+
+	var pathParts, idParts []string
+	inPath, inID := false, false
+	for _, line := range lines {
+		if w := lipgloss.Width(line); w >= 100 {
+			t.Fatalf("line exceeds terminal width (<100): width=%d line=%q", w, line)
+		}
+		trimmed := strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(trimmed, "Path: "):
+			inPath, inID = true, false
+			pathParts = append(pathParts, strings.TrimPrefix(trimmed, "Path: "))
+		case strings.HasPrefix(trimmed, "ID:"):
+			inPath, inID = false, true
+			idParts = append(idParts, strings.TrimSpace(strings.TrimPrefix(trimmed, "ID:")))
+		case trimmed == "":
+			inPath, inID = false, false
+		case inPath && strings.HasPrefix(line, "                    "):
+			pathParts = append(pathParts, trimmed)
+		case inID && strings.HasPrefix(line, "                    "):
+			idParts = append(idParts, trimmed)
+		default:
+			inPath, inID = false, false
+		}
+	}
+
+	gotPath := strings.Join(pathParts, "")
+	if gotPath != longPath {
+		t.Fatalf("wrapped Path lost characters:\ngot:  %q\nwant: %q", gotPath, longPath)
+	}
+	gotID := strings.Join(idParts, "")
+	if gotID != longID {
+		t.Fatalf("wrapped ID lost characters:\ngot:  %q\nwant: %q", gotID, longID)
 	}
 }

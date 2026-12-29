@@ -215,6 +215,7 @@ func (g *Gate) checkBlocked(clean string) error {
 		"/Library/PreferencePanes":          true,
 		"/Library/Internet Plug-Ins":        true,
 		"/Applications":                     true,
+		"/Applications/Utilities":           true,
 		"/Users":                            true,
 		"/Users/Shared":                     true,
 		"/Volumes":                          true,
@@ -236,6 +237,7 @@ func (g *Gate) checkBlocked(clean string) error {
 		h := filepath.Clean(g.HomeDir)
 		for _, rel := range []string{
 			"",
+			"Applications",
 			"Library",
 			"Library/Application Support",
 			"Library/Caches",

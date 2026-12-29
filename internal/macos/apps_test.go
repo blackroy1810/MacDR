@@ -103,7 +103,7 @@ func TestDiscoverAppsAndInspectFallback(t *testing.T) {
 	}
 }
 
-func TestDiscoverAppsDepth3AndNoBundleDescent(t *testing.T) {
+func TestDiscoverAppsDepth5AndNoBundleDescent(t *testing.T) {
 	tmp := t.TempDir()
 	appsRoot := filepath.Join(tmp, "Applications")
 	userAppsRoot := filepath.Join(tmp, "UserApplications")
@@ -117,8 +117,9 @@ func TestDiscoverAppsDepth3AndNoBundleDescent(t *testing.T) {
 	makeBundle(filepath.Join(appsRoot, "Foo.app", "Contents", "Helpers", "Inner.app"))
 	makeBundle(filepath.Join(appsRoot, "Python 3.14", "IDLE.app"))
 	makeBundle(filepath.Join(userAppsRoot, "Chrome Apps.localized", "MyPWA.app"))
-	makeBundle(filepath.Join(appsRoot, "Lvl1", "Lvl2", "Deep.app"))
-	makeBundle(filepath.Join(appsRoot, "Lvl1", "Lvl2", "Lvl3", "TooDeep.app"))
+	makeBundle(filepath.Join(userAppsRoot, "CrossOver", "Loxone", "LoxoneConfig", "Loxone Config.app"))
+	makeBundle(filepath.Join(appsRoot, "Lvl1", "Lvl2", "Lvl3", "Lvl4", "Depth5.app"))
+	makeBundle(filepath.Join(appsRoot, "Lvl1", "Lvl2", "Lvl3", "Lvl4", "Lvl5", "TooDeep.app"))
 
 	runner := stubAppRunner{
 		fn: func(name string, args ...string) (CmdResult, error) {
@@ -136,7 +137,8 @@ func TestDiscoverAppsDepth3AndNoBundleDescent(t *testing.T) {
 		filepath.Join(appsRoot, "Foo.app"),
 		filepath.Join(appsRoot, "Python 3.14", "IDLE.app"),
 		filepath.Join(userAppsRoot, "Chrome Apps.localized", "MyPWA.app"),
-		filepath.Join(appsRoot, "Lvl1", "Lvl2", "Deep.app"),
+		filepath.Join(userAppsRoot, "CrossOver", "Loxone", "LoxoneConfig", "Loxone Config.app"),
+		filepath.Join(appsRoot, "Lvl1", "Lvl2", "Lvl3", "Lvl4", "Depth5.app"),
 	}
 	for _, w := range want {
 		if !paths[w] {
@@ -145,7 +147,7 @@ func TestDiscoverAppsDepth3AndNoBundleDescent(t *testing.T) {
 	}
 	for _, bad := range []string{
 		filepath.Join(appsRoot, "Foo.app", "Contents", "Helpers", "Inner.app"),
-		filepath.Join(appsRoot, "Lvl1", "Lvl2", "Lvl3", "TooDeep.app"),
+		filepath.Join(appsRoot, "Lvl1", "Lvl2", "Lvl3", "Lvl4", "Lvl5", "TooDeep.app"),
 	} {
 		if paths[bad] {
 			t.Errorf("did NOT expect discovered app %q", bad)
