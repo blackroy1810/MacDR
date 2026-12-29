@@ -35,6 +35,30 @@ var ErrInterrupted = errors.New("interrupted")
 // sub-view to jump straight back to the main menu.
 var ErrReturnToMenu = errors.New("return to main menu")
 
+// SortMode controls item ordering in interactive list views.
+type SortMode int
+
+const (
+	SortBySizeDesc SortMode = iota
+	SortByNameAsc
+)
+
+// Label returns a concise display label for the sort mode.
+func (s SortMode) Label() string {
+	if s == SortByNameAsc {
+		return "Name ↑"
+	}
+	return "Size ↓"
+}
+
+// Toggle switches between SortBySizeDesc and SortByNameAsc.
+func (s SortMode) Toggle() SortMode {
+	if s == SortByNameAsc {
+		return SortBySizeDesc
+	}
+	return SortByNameAsc
+}
+
 // IsTTY reports whether f refers to a real interactive terminal (rejecting /dev/null and pipes).
 func IsTTY(f *os.File) bool {
 	if f == nil {

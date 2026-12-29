@@ -1236,3 +1236,37 @@ func TestScanOrphansWebKitAndPrefCompanions(t *testing.T) {
 		}
 	}
 }
+
+func TestListInstalledAppsSortedBySizeDesc(t *testing.T) {
+	tmp := t.TempDir()
+	appDir := filepath.Join(tmp, "Applications")
+
+	smallApp := makeApp(t, appDir, "AlphaSmall.app")
+	writeFile(t, filepath.Join(smallApp, "Contents", "data.bin"), 4096)
+
+	largeApp := makeApp(t, appDir, "ZetaLarge.app")
+	writeFile(t, filepath.Join(largeApp, "Contents", "data.bin"), 65536)
+
+	tieB := makeApp(t, appDir, "BravoTie.app")
+	writeFile(t, filepath.Join(tieB, "Contents", "data.bin"), 16384)
+
+	tieA := makeApp(t, appDir, "CharlieTie.app")
+	writeFile(t, filepath.Join(tieA, "Contents", "data.bin"), 16384)
+
+	apps := ListInstalledApps(context.Background(), Options{
+		HomeDir:       filepath.Join(tmp, "home"),
+		AppDirs:       []string{appDir},
+		SystemAppDirs: []string{filepath.Join(tmp, "SysApps")},
+		Config:        config.DefaultConfig(),
+		Runner:        &fakeRunner{},
+	})
+	if len(apps) != 4 {
+		t.Fatalf("expected 4 apps, got %d", len(apps))
+	}
+	want := []string{"ZetaLarge", "BravoTie", "CharlieTie", "AlphaSmall"}
+	for i, w := range want {
+		if apps[i].Name != w {
+			t.Fatalf("index %d: got %q (%d B), want %q (all=%+v)", i, apps[i].Name, apps[i].Bytes, w, apps)
+		}
+	}
+}

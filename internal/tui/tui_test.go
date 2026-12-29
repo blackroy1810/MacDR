@@ -482,3 +482,111 @@ func TestChecklistAndPickerBackKeys(t *testing.T) {
 		t.Fatalf("picker ctrl+c should set Interrupted=true: canceled=%v interrupted=%v", pc.Canceled, pc.Interrupted)
 	}
 }
+
+func TestPickerSortBySizeDefaultAndToggle(t *testing.T) {
+	apps := []macos.AppBundle{
+		{Name: "AlphaSmall", Path: "/Applications/AlphaSmall.app", Bytes: 100},
+		{Name: "ZetaLarge", Path: "/Applications/ZetaLarge.app", Bytes: 900},
+		{Name: "CharlieTie", Path: "/Applications/CharlieTie.app", Bytes: 500},
+		{Name: "BravoTie", Path: "/Applications/BravoTie.app", Bytes: 500},
+	}
+	m := NewPickerModel(apps)
+	wantSize := []string{"ZetaLarge", "BravoTie", "CharlieTie", "AlphaSmall"}
+	for i, w := range wantSize {
+		if m.Filtered[i].Name != w {
+			t.Fatalf("default order[%d]: got %q, want %q", i, m.Filtered[i].Name, w)
+		}
+	}
+	if !strings.Contains(m.View(), "Sort: Size ↓") {
+		t.Fatalf("expected Sort: Size ↓ in view:\n%s", m.View())
+	}
+
+	// Toggle with Tab -> Name ↑.
+	nm, _ := m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	m = nm.(PickerModel)
+	if m.Sort != SortByNameAsc {
+		t.Fatalf("expected SortByNameAsc after Tab")
+	}
+	wantName := []string{"AlphaSmall", "BravoTie", "CharlieTie", "ZetaLarge"}
+	for i, w := range wantName {
+		if m.Filtered[i].Name != w {
+			t.Fatalf("name order[%d]: got %q, want %q", i, m.Filtered[i].Name, w)
+		}
+	}
+	if !strings.Contains(m.View(), "Sort: Name ↑") {
+		t.Fatalf("expected Sort: Name ↑ in view:\n%s", m.View())
+	}
+
+	// Filtering preserves Name ↑ sort.
+	nm, _ = m.Update(key("a"))
+	m = nm.(PickerModel)
+	if len(m.Filtered) < 2 || m.Filtered[0].Name != "AlphaSmall" {
+		t.Fatalf("expected filtered list to stay alphabetical, got %+v", m.Filtered)
+	}
+
+	// Toggle back with Ctrl+S -> Size ↓.
+	nm, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlS})
+	m = nm.(PickerModel)
+	if m.Sort != SortBySizeDesc {
+		t.Fatalf("expected SortBySizeDesc after Ctrl+S")
+	}
+	if m.Filtered[0].Name != "ZetaLarge" {
+		t.Fatalf("expected largest item first after Ctrl+S, got %q", m.Filtered[0].Name)
+	}
+}
+
+func TestSpaceTreeSortToggleAndPersistAcrossDirs(t *testing.T) {
+	root := t.TempDir()
+	alpha := filepath.Join(root, "alpha")
+	zeta := filepath.Join(root, "zeta")
+	delta := filepath.Join(alpha, "delta")
+	beta := filepath.Join(alpha, "beta")
+	_ = os.MkdirAll(delta, 0o755)
+	_ = os.MkdirAll(beta, 0o755)
+	_ = os.MkdirAll(zeta, 0o755)
+
+	rep := space.Report{
+		APFS: macos.ComputeVolumeMetrics("/System/Volumes/Data", 1_000_000_000, 400_000_000, 500_000_000),
+		TopDirs: []space.PathEntry{
+			{Path: alpha, Bytes: 100_000_000, Exists: true},
+			{Path: zeta, Bytes: 300_000_000, Exists: true},
+		},
+	}
+	scanFn := func(_ context.Context, dir string) ([]space.PathEntry, error) {
+		if dir == alpha {
+			return []space.PathEntry{
+				{Path: delta, Bytes: 50_000_000, Exists: true},
+				{Path: beta, Bytes: 10_000_000, Exists: true},
+			}, nil
+		}
+		return rep.TopDirs, nil
+	}
+
+	m := NewSpaceTreeModel(context.Background(), rep, root, scanFn)
+	if m.Entries[0].Path != zeta || m.Entries[1].Path != alpha {
+		t.Fatalf("expected default Size ↓ order (zeta, alpha), got %+v", m.Entries)
+	}
+
+	// Toggle to Name ↑.
+	nm, _ := m.Update(key("s"))
+	m = nm.(SpaceTreeModel)
+	if m.Sort != SortByNameAsc || m.Entries[0].Path != alpha || !strings.Contains(m.View(), "Sort: Name ↑") {
+		t.Fatalf("expected Name ↑ order (alpha first) after s: sort=%v entries=%+v", m.Sort, m.Entries)
+	}
+
+	// Drill into alpha -> Name ↑ persists in loaded subdir (beta before delta).
+	nm, cmd := m.Update(key("enter"))
+	m = nm.(SpaceTreeModel)
+	nm, _ = m.Update(cmd())
+	m = nm.(SpaceTreeModel)
+	if m.CurrentDir != alpha || m.Entries[0].Path != beta || m.Entries[1].Path != delta {
+		t.Fatalf("expected Name ↑ persisted in subdir (beta, delta), got dir=%s entries=%+v", m.CurrentDir, m.Entries)
+	}
+
+	// Toggle back to Size ↓ (delta before beta).
+	nm, _ = m.Update(key("s"))
+	m = nm.(SpaceTreeModel)
+	if m.Sort != SortBySizeDesc || m.Entries[0].Path != delta || m.Entries[1].Path != beta {
+		t.Fatalf("expected Size ↓ order (delta, beta) after s, got %+v", m.Entries)
+	}
+}
