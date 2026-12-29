@@ -50,6 +50,16 @@ func ListInstalledApps(ctx context.Context, opts Options) []macos.AppBundle {
 	}
 	close(ch)
 	wg.Wait()
+	sort.SliceStable(apps, func(i, j int) bool {
+		if apps[i].Bytes != apps[j].Bytes {
+			return apps[i].Bytes > apps[j].Bytes
+		}
+		ni, nj := strings.ToLower(apps[i].Name), strings.ToLower(apps[j].Name)
+		if ni != nj {
+			return ni < nj
+		}
+		return apps[i].Path < apps[j].Path
+	})
 	return apps
 }
 

@@ -38,6 +38,7 @@ type SpaceTreeModel struct {
 	Cursor      int
 	Offset      int
 	Height      int
+	Sort        SortMode
 	Loading     bool
 	Err         string
 	Quitted     bool
@@ -53,7 +54,7 @@ func NewSpaceTreeModel(ctx context.Context, rep space.Report, rootDir string, sc
 	}
 	entries := make([]space.PathEntry, len(rep.TopDirs))
 	copy(entries, rep.TopDirs)
-	sortSpaceEntries(entries)
+	sortSpaceEntries(entries, SortBySizeDesc)
 	cleanRoot := filepath.Clean(rootDir)
 	return SpaceTreeModel{
 		Ctx:        ctx,
@@ -62,6 +63,7 @@ func NewSpaceTreeModel(ctx context.Context, rep space.Report, rootDir string, sc
 		CurrentDir: cleanRoot,
 		Entries:    entries,
 		Height:     spacePageSize,
+		Sort:       SortBySizeDesc,
 		ScanFn:     scanFn,
 	}
 }
@@ -98,7 +100,7 @@ func (m SpaceTreeModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.Err = ""
 		m.CurrentDir = filepath.Clean(msg.dir)
-		sortSpaceEntries(msg.entries)
+		sortSpaceEntries(msg.entries, m.Sort)
 		m.Entries = msg.entries
 		m.Cursor = 0
 		m.Offset = 0
@@ -149,6 +151,11 @@ func (m SpaceTreeModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m.Loading = true
 			return m, m.loadDirCmd(parent)
+		case "s":
+			m.Sort = m.Sort.Toggle()
+			sortSpaceEntries(m.Entries, m.Sort)
+			m.Cursor = 0
+			m.Offset = 0
 		case "q", "esc":
 			m.Quitted = true
 			return m, tea.Quit
@@ -200,7 +207,7 @@ func (m SpaceTreeModel) View() string {
 	b.WriteString(fmt.Sprintf("Swap: %s used | SMART: %s | Snapshots: %s\n",
 		types.FormatBytesDecimal(m.Report.Swap.UsedBytes), smartSummary, snapSummary))
 
-	b.WriteString("\n" + subtitleStyle.Render("Dir: "+m.CurrentDir) + "\n")
+	b.WriteString("\n" + subtitleStyle.Render(fmt.Sprintf("Dir: %s   •   Sort: %s (s)", m.CurrentDir, m.Sort.Label())) + "\n")
 	if m.Loading {
 		b.WriteString(warnStyle.Render("Loading directory...") + "\n")
 	}
@@ -244,7 +251,7 @@ func (m SpaceTreeModel) View() string {
 		}
 	}
 
-	b.WriteString("\n" + helpStyle.Render("↑/↓ or j/k: move • Enter/→/l: drill in • ←/Backspace: back • q/Esc: main menu • Ctrl+C: exit") + "\n")
+	b.WriteString("\n" + helpStyle.Render("↑/↓ or j/k: move • Enter/→/l: drill in • ←/Backspace: back • s: sort • q/Esc: main menu • Ctrl+C: exit") + "\n")
 	return b.String()
 }
 
@@ -262,10 +269,24 @@ func renderBar(val, maxVal uint64, width int) string {
 	return barFillStyle.Render(strings.Repeat("█", filled)) + barEmptyStyle.Render(strings.Repeat("░", width-filled))
 }
 
-func sortSpaceEntries(entries []space.PathEntry) {
-	sort.Slice(entries, func(i, j int) bool {
+func sortSpaceEntries(entries []space.PathEntry, mode SortMode) {
+	sort.SliceStable(entries, func(i, j int) bool {
+		if mode == SortByNameAsc {
+			ni, nj := strings.ToLower(filepath.Base(entries[i].Path)), strings.ToLower(filepath.Base(entries[j].Path))
+			if ni != nj {
+				return ni < nj
+			}
+			if entries[i].Bytes != entries[j].Bytes {
+				return entries[i].Bytes > entries[j].Bytes
+			}
+			return entries[i].Path < entries[j].Path
+		}
 		if entries[i].Bytes != entries[j].Bytes {
 			return entries[i].Bytes > entries[j].Bytes
+		}
+		ni, nj := strings.ToLower(filepath.Base(entries[i].Path)), strings.ToLower(filepath.Base(entries[j].Path))
+		if ni != nj {
+			return ni < nj
 		}
 		return entries[i].Path < entries[j].Path
 	})

@@ -3,6 +3,7 @@ package tui
 import (
 	"fmt"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -24,6 +25,7 @@ type PickerModel struct {
 	Selected    *macos.AppBundle
 	Canceled    bool
 	Interrupted bool
+	Sort        SortMode
 	Height      int
 	Width      int
 	TermHeight int
@@ -35,6 +37,7 @@ func NewPickerModel(apps []macos.AppBundle) PickerModel {
 	copy(copied, apps)
 	m := PickerModel{
 		All:    copied,
+		Sort:   SortBySizeDesc,
 		Height: pickerPageSize,
 	}
 	m.applyFilter()
@@ -56,6 +59,7 @@ func (m *PickerModel) applyFilter() {
 		}
 		m.Filtered = out
 	}
+	sortApps(m.Filtered, m.Sort)
 	if m.Cursor >= len(m.Filtered) {
 		m.Cursor = len(m.Filtered) - 1
 	}
@@ -63,6 +67,29 @@ func (m *PickerModel) applyFilter() {
 		m.Cursor = 0
 	}
 	m.Offset = 0
+}
+
+func sortApps(apps []macos.AppBundle, mode SortMode) {
+	sort.SliceStable(apps, func(i, j int) bool {
+		if mode == SortByNameAsc {
+			ni, nj := strings.ToLower(apps[i].Name), strings.ToLower(apps[j].Name)
+			if ni != nj {
+				return ni < nj
+			}
+			if apps[i].Bytes != apps[j].Bytes {
+				return apps[i].Bytes > apps[j].Bytes
+			}
+			return apps[i].Path < apps[j].Path
+		}
+		if apps[i].Bytes != apps[j].Bytes {
+			return apps[i].Bytes > apps[j].Bytes
+		}
+		ni, nj := strings.ToLower(apps[i].Name), strings.ToLower(apps[j].Name)
+		if ni != nj {
+			return ni < nj
+		}
+		return apps[i].Path < apps[j].Path
+	})
 }
 
 func (m *PickerModel) ensureVisible() {
@@ -110,6 +137,11 @@ func (m PickerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.Cursor++
 				m.ensureVisible()
 			}
+		case tea.KeyTab, tea.KeyCtrlS:
+			m.Sort = m.Sort.Toggle()
+			m.Cursor = 0
+			m.Offset = 0
+			m.applyFilter()
 		case tea.KeyLeft:
 			m.Canceled = true
 			return m, tea.Quit
@@ -160,7 +192,7 @@ func (m PickerModel) View() string {
 	}
 
 	b.WriteString(titleStyle.Render("macdr uninstall — Select Application") + "\n")
-	filterLine := fmt.Sprintf("Filter: %s_", m.Filter)
+	filterLine := fmt.Sprintf("Filter: %s_   •   Sort: %s (Tab)", m.Filter, m.Sort.Label())
 	if maxLineWidth > 0 {
 		filterLine = truncateDisplayWidth(filterLine, maxLineWidth)
 	}
@@ -256,7 +288,7 @@ func (m PickerModel) View() string {
 		}
 	}
 
-	helpText := "Type to filter • Backspace: erase/back • ↑/↓: move • Enter: select • ←/Esc: main menu • Ctrl+C: exit"
+	helpText := "Type to filter • Backspace: erase/back • ↑/↓: move • Tab: sort • Enter: select • ←/Esc: main menu • Ctrl+C: exit"
 	helpLines := []string{helpText}
 	if maxLineWidth > 0 {
 		helpLines = wrapDisplayWidth(helpText, maxLineWidth)
