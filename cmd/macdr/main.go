@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -47,85 +48,115 @@ func newRootCmd() *cobra.Command {
 			if !tui.IsTTY(os.Stdin) || !tui.IsTTY(os.Stdout) || gf.jsonOutput {
 				return cmd.Help()
 			}
-			action, err := tui.RunMainMenu(gf.dryRun)
-			if err != nil {
-				return err
-			}
-			if action == tui.ActionQuit {
-				return nil
-			}
-			cfg, err := loadConfigForMenu(gf)
-			if err != nil {
-				return err
-			}
 			ctx := cmd.Context()
-			switch action {
-			case tui.ActionDoctor:
-				rep := doctor.Run(ctx, doctor.Options{Config: cfg})
-				ui.RenderDoctor(os.Stdout, rep)
-				return nil
-			case tui.ActionSpace:
-				return runSpaceWorkflow(ctx, gf, cfg, "", 20, true)
-			case tui.ActionClean:
-				previewGate, gerr := safety.NewGate(true)
-				if gerr != nil {
-					return gerr
-				}
-				preview, cerr := clean.Run(ctx, clean.Options{
-					DryRun: true,
-					Config: cfg,
-					Gate:   previewGate,
-				})
-				if cerr != nil {
-					return cerr
-				}
-				ui.RenderClean(os.Stdout, preview, true)
-				if gf.dryRun {
+			for {
+				if ctx.Err() != nil {
 					return nil
 				}
-				if !promptConfirm(os.Stdin, os.Stderr, "Proceed with live cleanup (Tier 1 & Tier 2)?") {
-					fmt.Fprintln(os.Stdout, "Canceled. No files were removed.")
+				action, err := tui.RunMainMenu(gf.dryRun)
+				if err != nil {
+					return err
+				}
+				if action == tui.ActionQuit {
 					return nil
 				}
-				liveGate, gerr := safety.NewGate(false)
-				if gerr != nil {
-					return gerr
+				cfg, err := loadConfigForMenu(gf)
+				if err != nil {
+					return err
 				}
-				live, cerr := clean.Run(ctx, clean.Options{
-					DryRun: false,
-					Config: cfg,
-					Gate:   liveGate,
-					ConfirmFn: func(p string) bool {
-						return promptConfirm(os.Stdin, os.Stderr, p)
-					},
-				})
-				if cerr != nil {
-					return cerr
+				switch action {
+				case tui.ActionDoctor:
+					rep := doctor.Run(ctx, doctor.Options{Config: cfg})
+					ui.RenderDoctor(os.Stdout, rep)
+					waitReturnToMenu(os.Stdin, os.Stderr)
+				case tui.ActionSpace:
+					if err := runSpaceWorkflow(ctx, gf, cfg, "", 20, true); err != nil {
+						if errors.Is(err, tui.ErrInterrupted) {
+							return nil
+						}
+						return err
+					}
+				case tui.ActionClean:
+					previewGate, gerr := safety.NewGate(true)
+					if gerr != nil {
+						return gerr
+					}
+					preview, cerr := clean.Run(ctx, clean.Options{
+						DryRun: true,
+						Config: cfg,
+						Gate:   previewGate,
+					})
+					if cerr != nil {
+						return cerr
+					}
+					ui.RenderClean(os.Stdout, preview, true)
+					if gf.dryRun {
+						waitReturnToMenu(os.Stdin, os.Stderr)
+						continue
+					}
+					if !promptConfirm(os.Stdin, os.Stderr, "Proceed with live cleanup (Tier 1 & Tier 2)?") {
+						fmt.Fprintln(os.Stdout, "Canceled. No files were removed.")
+						waitReturnToMenu(os.Stdin, os.Stderr)
+						continue
+					}
+					liveGate, gerr := safety.NewGate(false)
+					if gerr != nil {
+						return gerr
+					}
+					live, cerr := clean.Run(ctx, clean.Options{
+						DryRun: false,
+						Config: cfg,
+						Gate:   liveGate,
+						ConfirmFn: func(p string) bool {
+							return promptConfirm(os.Stdin, os.Stderr, p)
+						},
+					})
+					if cerr != nil {
+						return cerr
+					}
+					ui.RenderClean(os.Stdout, live, false)
+					waitReturnToMenu(os.Stdin, os.Stderr)
+				case tui.ActionUninstall:
+					gate, gerr := safety.NewGate(gf.dryRun)
+					if gerr != nil {
+						return gerr
+					}
+					acted, uerr := runUninstallFlow(ctx, gf, uninstall.Options{
+						DryRun: gf.dryRun,
+						Config: cfg,
+						Gate:   gate,
+					}, "", false, nil)
+					if uerr != nil {
+						if errors.Is(uerr, tui.ErrInterrupted) {
+							return nil
+						}
+						return uerr
+					}
+					if acted {
+						waitReturnToMenu(os.Stdin, os.Stderr)
+					}
+				case tui.ActionOrphans:
+					gate, gerr := safety.NewGate(gf.dryRun)
+					if gerr != nil {
+						return gerr
+					}
+					acted, oerr := runOrphansFlow(ctx, gf, uninstall.Options{
+						DryRun: gf.dryRun,
+						Config: cfg,
+						Gate:   gate,
+					}, false, nil)
+					if oerr != nil {
+						if errors.Is(oerr, tui.ErrInterrupted) {
+							return nil
+						}
+						return oerr
+					}
+					if acted {
+						waitReturnToMenu(os.Stdin, os.Stderr)
+					}
+				default:
+					return nil
 				}
-				ui.RenderClean(os.Stdout, live, false)
-				return nil
-			case tui.ActionUninstall:
-				gate, gerr := safety.NewGate(gf.dryRun)
-				if gerr != nil {
-					return gerr
-				}
-				return runUninstallFlow(ctx, gf, uninstall.Options{
-					DryRun: gf.dryRun,
-					Config: cfg,
-					Gate:   gate,
-				}, "", false, nil)
-			case tui.ActionOrphans:
-				gate, gerr := safety.NewGate(gf.dryRun)
-				if gerr != nil {
-					return gerr
-				}
-				return runOrphansFlow(ctx, gf, uninstall.Options{
-					DryRun: gf.dryRun,
-					Config: cfg,
-					Gate:   gate,
-				}, false, nil)
-			default:
-				return nil
 			}
 		},
 	}

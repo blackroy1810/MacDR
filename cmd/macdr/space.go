@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 
 	"github.com/spf13/cobra"
@@ -31,7 +32,11 @@ func newSpaceCmd(gf *globalFlags) *cobra.Command {
 			if len(args) == 1 {
 				scanPath = args[0]
 			}
-			return runSpaceWorkflow(cmd.Context(), gf, cfg, scanPath, topN, useTUI)
+			err = runSpaceWorkflow(cmd.Context(), gf, cfg, scanPath, topN, useTUI)
+			if errors.Is(err, tui.ErrInterrupted) {
+				return nil
+			}
+			return err
 		},
 	}
 	cmd.Flags().IntVar(&topN, "top", 20, "maximum number of top directories to display")

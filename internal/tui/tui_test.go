@@ -304,3 +304,119 @@ func TestPickerWrapsLongPathAndBundleIDWithinTerminalWidth(t *testing.T) {
 		t.Fatalf("wrapped ID lost characters:\ngot:  %q\nwant: %q", gotID, longID)
 	}
 }
+
+func TestSpaceTreeBackNavigatesToRootThenParentMenu(t *testing.T) {
+	root := t.TempDir()
+	child := filepath.Join(root, "projects")
+	_ = os.MkdirAll(child, 0o755)
+	sub := filepath.Join(child, "repo")
+	_ = os.MkdirAll(sub, 0o755)
+
+	rep := space.Report{
+		APFS: macos.ComputeVolumeMetrics("/System/Volumes/Data", 1_000_000_000, 400_000_000, 500_000_000),
+		TopDirs: []space.PathEntry{
+			{Path: child, Bytes: 200_000_000, Human: "200.0 MB", Exists: true},
+		},
+	}
+
+	scanFn := func(_ context.Context, dir string) ([]space.PathEntry, error) {
+		if dir == child {
+			return []space.PathEntry{{Path: sub, Bytes: 150_000_000, Human: "150.0 MB", Exists: true}}, nil
+		}
+		return []space.PathEntry{{Path: child, Bytes: 200_000_000, Human: "200.0 MB", Exists: true}}, nil
+	}
+
+	// Drill into child, press backspace -> returns to root WITHOUT quitting.
+	m := NewSpaceTreeModel(context.Background(), rep, root, scanFn)
+	nm, cmd := m.Update(key("enter"))
+	m = nm.(SpaceTreeModel)
+	nm, _ = m.Update(cmd())
+	m = nm.(SpaceTreeModel)
+	if m.CurrentDir != child {
+		t.Fatalf("expected drilled into child, got %s", m.CurrentDir)
+	}
+	nm, cmd = m.Update(key("backspace"))
+	m = nm.(SpaceTreeModel)
+	nm, _ = m.Update(cmd())
+	m = nm.(SpaceTreeModel)
+	if m.CurrentDir != root || m.Quitted {
+		t.Fatalf("expected back at root without quitting, got dir=%s quitted=%v", m.CurrentDir, m.Quitted)
+	}
+
+	// Already at root: backspace, left, h all return to parent menu (Quitted=true, Interrupted=false).
+	for _, k := range []string{"backspace", "left", "h", "q", "esc"} {
+		mt := m
+		nm, cmd = mt.Update(key(k))
+		mt = nm.(SpaceTreeModel)
+		if cmd == nil || !mt.Quitted || mt.Interrupted {
+			t.Fatalf("key %q at root should return to parent menu: cmd=%v quitted=%v interrupted=%v", k, cmd != nil, mt.Quitted, mt.Interrupted)
+		}
+	}
+
+	// ctrl+c sets Quitted=true AND Interrupted=true.
+	mc := m
+	nm, cmd = mc.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	mc = nm.(SpaceTreeModel)
+	if cmd == nil || !mc.Quitted || !mc.Interrupted {
+		t.Fatalf("expected ctrl+c to set Interrupted=true: quitted=%v interrupted=%v", mc.Quitted, mc.Interrupted)
+	}
+}
+
+func TestChecklistAndPickerBackKeys(t *testing.T) {
+	items := []ChecklistItem{{ID: "1", Label: "Item 1", Bytes: 100}}
+	for _, k := range []string{"left", "backspace", "h"} {
+		m := NewChecklistModel("Title", "Sub", items)
+		nm, cmd := m.Update(key(k))
+		m = nm.(ChecklistModel)
+		if cmd == nil || !m.Canceled || m.ReturnToMenu || m.Interrupted {
+			t.Fatalf("checklist key %q should go back 1 level: canceled=%v menu=%v interrupted=%v", k, m.Canceled, m.ReturnToMenu, m.Interrupted)
+		}
+	}
+	for _, k := range []string{"q", "esc"} {
+		m := NewChecklistModel("Title", "Sub", items)
+		nm, cmd := m.Update(key(k))
+		m = nm.(ChecklistModel)
+		if cmd == nil || !m.Canceled || !m.ReturnToMenu || m.Interrupted {
+			t.Fatalf("checklist key %q should return to main menu: canceled=%v menu=%v interrupted=%v", k, m.Canceled, m.ReturnToMenu, m.Interrupted)
+		}
+	}
+	mc := NewChecklistModel("Title", "Sub", items)
+	nm, cmd := mc.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	mc = nm.(ChecklistModel)
+	if cmd == nil || !mc.Canceled || mc.ReturnToMenu || !mc.Interrupted {
+		t.Fatalf("checklist ctrl+c should set Interrupted=true: canceled=%v menu=%v interrupted=%v", mc.Canceled, mc.ReturnToMenu, mc.Interrupted)
+	}
+
+	apps := []macos.AppBundle{{Name: "Demo", Path: "/Applications/Demo.app", Bytes: 100}}
+	// Non-empty filter: backspace erases filter without canceling.
+	pm := NewPickerModel(apps)
+	nm, _ = pm.Update(key("a"))
+	pm = nm.(PickerModel)
+	nm, _ = pm.Update(key("b"))
+	pm = nm.(PickerModel)
+	nm, cmd = pm.Update(key("backspace"))
+	pm = nm.(PickerModel)
+	if cmd != nil || pm.Canceled || pm.Filter != "a" {
+		t.Fatalf("picker backspace with filter should erase rune: filter=%q canceled=%v", pm.Filter, pm.Canceled)
+	}
+	// Non-empty filter: left arrow returns to parent immediately.
+	nm, cmd = pm.Update(key("left"))
+	pm = nm.(PickerModel)
+	if cmd == nil || !pm.Canceled || pm.Interrupted {
+		t.Fatalf("picker left arrow should return to parent: canceled=%v interrupted=%v", pm.Canceled, pm.Interrupted)
+	}
+	// Empty filter: backspace returns to parent immediately.
+	pe := NewPickerModel(apps)
+	nm, cmd = pe.Update(key("backspace"))
+	pe = nm.(PickerModel)
+	if cmd == nil || !pe.Canceled || pe.Interrupted {
+		t.Fatalf("picker backspace with empty filter should return to parent: canceled=%v interrupted=%v", pe.Canceled, pe.Interrupted)
+	}
+	// ctrl+c sets Interrupted=true.
+	pc := NewPickerModel(apps)
+	nm, cmd = pc.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	pc = nm.(PickerModel)
+	if cmd == nil || !pc.Canceled || !pc.Interrupted {
+		t.Fatalf("picker ctrl+c should set Interrupted=true: canceled=%v interrupted=%v", pc.Canceled, pc.Interrupted)
+	}
+}
