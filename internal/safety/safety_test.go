@@ -50,6 +50,7 @@ func TestValidatePathBlocksSystemAndCriticalUserPaths(t *testing.T) {
 		filepath.Join(home, "Applications"),
 		filepath.Join(home, "Library"),
 		filepath.Join(home, "Library", "Caches"),
+		filepath.Join(home, "Library", "WebKit"),
 		filepath.Join(home, "Library", "Keychains", "login.keychain-db"),
 		filepath.Join(home, "Library", "Mobile Documents", "com~apple~CloudDocs"),
 		filepath.Join(home, "Library", "Accounts", "Accounts4.sqlite"),

@@ -1168,3 +1168,71 @@ func TestPkgForgetRequiresAppSelected(t *testing.T) {
 		t.Fatalf("expected 1 PkgForgetAction when app is selected, got %+v", full.PkgForgetActions)
 	}
 }
+
+func TestScanOrphansWebKitAndPrefCompanions(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	appDir := filepath.Join(tmp, "Applications")
+	sysAppDir := filepath.Join(tmp, "SysApps")
+
+	makeApp(t, appDir, "InstalledApp.app")
+
+	// WebKit entries: system infra, Apple, installed app must be skipped; ghost app detected.
+	writeFile(t, filepath.Join(home, "Library", "WebKit", "Databases", "index.db"), 128)
+	writeFile(t, filepath.Join(home, "Library", "WebKit", "WebPush", "state"), 128)
+	writeFile(t, filepath.Join(home, "Library", "WebKit", "com.apple.TV", "data"), 128)
+	writeFile(t, filepath.Join(home, "Library", "WebKit", "com.example.installed", "cache"), 128)
+	ghostWebKit := filepath.Join(home, "Library", "WebKit", "com.ghost.legacy")
+	writeFile(t, filepath.Join(ghostWebKit, "data"), 512)
+
+	// Preferences companion files.
+	ghostLicense := filepath.Join(home, "Library", "Preferences", "com.ghost.legacy.license")
+	ghostSHA := filepath.Join(home, "Library", "Preferences", "com.ghost.legacy.sha256")
+	writeFile(t, ghostLicense, 64)
+	writeFile(t, ghostSHA, 64)
+	// Must be skipped: installed app, Apple, non-reverse-DNS, unsupported ext, directory.
+	writeFile(t, filepath.Join(home, "Library", "Preferences", "com.example.installed.license"), 64)
+	writeFile(t, filepath.Join(home, "Library", "Preferences", "com.apple.logic.pro.license"), 64)
+	writeFile(t, filepath.Join(home, "Library", "Preferences", "notes.license"), 64)
+	writeFile(t, filepath.Join(home, "Library", "Preferences", "com.ghost.legacy.bak"), 64)
+	if err := os.MkdirAll(filepath.Join(home, "Library", "Preferences", "com.ghost.dir.license"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	runner := &fakeRunner{
+		fn: func(name string, args ...string) (macos.CmdResult, error) {
+			if name == "plutil" && strings.Contains(strings.Join(args, " "), "InstalledApp.app") {
+				return macos.CmdResult{Stdout: plistJSON("com.example.installed", "InstalledApp", "InstalledApp")}, nil
+			}
+			return macos.CmdResult{}, nil
+		},
+	}
+
+	rep := ScanOrphans(context.Background(), Options{
+		HomeDir:       home,
+		AppDirs:       []string{appDir},
+		SystemAppDirs: []string{sysAppDir},
+		Config:        config.DefaultConfig(),
+		Runner:        runner,
+	})
+
+	want := map[string]bool{
+		ghostWebKit:  true,
+		ghostLicense: true,
+		ghostSHA:     true,
+	}
+	if len(rep.Orphans) != len(want) {
+		t.Fatalf("expected exactly %d orphans, got %d: %+v", len(want), len(rep.Orphans), rep.Orphans)
+	}
+	for _, o := range rep.Orphans {
+		if !want[o.Path] {
+			t.Fatalf("unexpected orphan detected: %+v", o)
+		}
+		if o.Mode != safety.ModeTrash {
+			t.Fatalf("expected ModeTrash for %s, got %s", o.Path, o.Mode)
+		}
+		if o.Selected {
+			t.Fatalf("expected Selected=false for %s", o.Path)
+		}
+	}
+}
