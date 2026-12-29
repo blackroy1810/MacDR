@@ -525,6 +525,7 @@ func ExecutePlan(ctx context.Context, opts Options, plan Plan, selectedPaths map
 
 	// 3. Delegate Homebrew Cask removal when applicable.
 	skipAppGate := false
+	appRemoved := false
 	var appSelected bool
 	for _, art := range plan.Artifacts {
 		if art.Kind == "app" && isSelected(art) {
@@ -550,6 +551,7 @@ func ExecutePlan(ctx context.Context, opts Options, plan Plan, selectedPaths map
 				rep.BrewAction = "uninstalled"
 				if _, statErr := os.Lstat(plan.App.Path); os.IsNotExist(statErr) {
 					skipAppGate = true
+					appRemoved = true
 					for _, art := range plan.Artifacts {
 						if art.Kind == "app" {
 							rep.TotalReclaimedBytes += art.Bytes
@@ -616,24 +618,160 @@ func ExecutePlan(ctx context.Context, opts Options, plan Plan, selectedPaths map
 		if res.Status == safety.ActionDeleted || res.Status == safety.ActionTrashed || res.Status == safety.ActionDryRun {
 			rep.TotalReclaimedBytes += res.Bytes
 		}
+		if art.Kind == "app" && (res.Status == safety.ActionTrashed || res.Status == safety.ActionDeleted) {
+			appRemoved = true
+		}
 	}
 
-	// 5. Handle pkgutil receipts forget.
-	for _, pkgID := range plan.PkgReceipts {
+	// 4b. Clean up empty app wrapper parent directories beneath AppDirs (never touching AppDirs roots).
+	if (effectiveDryRun && appSelected) || (!effectiveDryRun && appRemoved) {
+		ignorePath := ""
 		if effectiveDryRun {
-			rep.PkgForgetActions = append(rep.PkgForgetActions, fmt.Sprintf("dry_run: sudo pkgutil --forget %s", pkgID))
-		} else if os.Geteuid() == 0 {
-			if _, err := o.Runner.Run(ctx, "pkgutil", "--forget", pkgID); err != nil {
-				rep.PkgForgetActions = append(rep.PkgForgetActions, fmt.Sprintf("error: pkgutil --forget %s (%v)", pkgID, err))
+			ignorePath = filepath.Clean(plan.App.Path)
+		}
+		wrapperDir := findEmptyAppWrapperDir(plan.App.Path, o.HomeDir, o.AppDirs, ignorePath)
+		if wrapperDir != "" && o.HomeDir != "" && !isSubpath(wrapperDir, o.HomeDir) && !matchesWrapperOwner(wrapperDir, ownerTokens) {
+			wrapperDir = ""
+		}
+		if wrapperDir != "" {
+			if requiresSudo(wrapperDir, o.HomeDir) && !effectiveDryRun && os.Geteuid() != 0 {
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf("skipped privileged item (requires sudo): %s", wrapperDir))
+				rep.Mutations = append(rep.Mutations, safety.MutationResult{
+					Path:     wrapperDir,
+					Mode:     safety.ModeTrash,
+					Category: "empty_wrapper_dir",
+					Reason:   "empty app wrapper directory",
+					Status:   safety.ActionSkipped,
+					Message:  "requires sudo privileges",
+				})
 			} else {
-				rep.PkgForgetActions = append(rep.PkgForgetActions, fmt.Sprintf("forgot: %s", pkgID))
+				res := gate.Execute(safety.MutationItem{
+					Path:        wrapperDir,
+					Mode:        safety.ModeTrash,
+					Category:    "empty_wrapper_dir",
+					Reason:      "empty app wrapper directory",
+					OwnerTokens: ownerTokens,
+				})
+				rep.Mutations = append(rep.Mutations, res)
+				if res.Status == safety.ActionDeleted || res.Status == safety.ActionTrashed || res.Status == safety.ActionDryRun {
+					rep.TotalReclaimedBytes += res.Bytes
+				}
 			}
-		} else {
-			rep.PkgForgetActions = append(rep.PkgForgetActions, fmt.Sprintf("hint: sudo pkgutil --forget %s", pkgID))
+		}
+	}
+
+	// 5. Handle pkgutil receipts forget (only when the app bundle itself was selected and removed/previewed).
+	if appSelected && (effectiveDryRun || appRemoved) {
+		for _, pkgID := range plan.PkgReceipts {
+			if effectiveDryRun {
+				rep.PkgForgetActions = append(rep.PkgForgetActions, fmt.Sprintf("dry_run: sudo pkgutil --forget %s", pkgID))
+			} else if os.Geteuid() == 0 {
+				if _, err := o.Runner.Run(ctx, "pkgutil", "--forget", pkgID); err != nil {
+					rep.PkgForgetActions = append(rep.PkgForgetActions, fmt.Sprintf("error: pkgutil --forget %s (%v)", pkgID, err))
+				} else {
+					rep.PkgForgetActions = append(rep.PkgForgetActions, fmt.Sprintf("forgot: %s", pkgID))
+				}
+			} else {
+				rep.PkgForgetActions = append(rep.PkgForgetActions, fmt.Sprintf("hint: sudo pkgutil --forget %s", pkgID))
+			}
 		}
 	}
 
 	return rep
+}
+
+func findEmptyAppWrapperDir(appPath, homeDir string, appDirs []string, ignorePath string) string {
+	cleanApp := filepath.Clean(appPath)
+	appRoot := ""
+	for _, d := range appDirs {
+		cand := filepath.Clean(expandWithHome(homeDir, d))
+		if cand == "" || cand == "." {
+			continue
+		}
+		if isSubpath(cleanApp, cand) && len(cand) > len(appRoot) {
+			appRoot = cand
+		}
+	}
+	if appRoot == "" || filepath.Dir(cleanApp) == appRoot {
+		return ""
+	}
+
+	highest := ""
+	cur := filepath.Dir(cleanApp)
+	for cur != appRoot && isSubpath(cur, appRoot) {
+		fi, err := os.Lstat(cur)
+		if err != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+			break
+		}
+		entries, err := os.ReadDir(cur)
+		if err != nil {
+			break
+		}
+		empty := true
+		for _, e := range entries {
+			entryPath := filepath.Clean(filepath.Join(cur, e.Name()))
+			if ignorePath != "" && entryPath == ignorePath {
+				continue
+			}
+			if highest != "" && entryPath == highest {
+				continue
+			}
+			if !e.IsDir() && e.Type()&os.ModeSymlink == 0 && (e.Name() == ".DS_Store" || e.Name() == ".localized") {
+				continue
+			}
+			empty = false
+			break
+		}
+		if !empty {
+			break
+		}
+		highest = cur
+		cur = filepath.Dir(cur)
+	}
+	return highest
+}
+
+func matchesWrapperOwner(clean string, ownerTokens []string) bool {
+	if len(ownerTokens) == 0 {
+		return false
+	}
+	base := strings.ToLower(strings.TrimSpace(filepath.Base(clean)))
+	if base == "" {
+		return false
+	}
+	baseSegs := strings.FieldsFunc(base, func(r rune) bool {
+		return r == '.' || r == '-' || r == '_' || r == ' '
+	})
+	baseCompact := compactToken(base)
+
+	for _, raw := range ownerTokens {
+		tok := strings.ToLower(strings.TrimSpace(raw))
+		if len(tok) < 3 {
+			continue
+		}
+		if base == tok {
+			return true
+		}
+		if len(tok) < 4 {
+			continue
+		}
+		if strings.HasPrefix(base, tok+".") ||
+			strings.HasPrefix(base, tok+"-") ||
+			strings.HasPrefix(base, tok+"_") ||
+			strings.HasPrefix(base, tok+" ") {
+			return true
+		}
+		for _, seg := range baseSegs {
+			if seg == tok {
+				return true
+			}
+		}
+		tokCompact := compactToken(tok)
+		if len(baseCompact) >= 4 && len(tokCompact) >= 4 && baseCompact == tokCompact {
+			return true
+		}
+	}
+	return false
 }
 
 func resolveTargetApp(ctx context.Context, o Options, apps []macos.AppBundle, query string) (macos.AppBundle, error) {
@@ -661,11 +799,22 @@ func resolveTargetApp(ctx context.Context, o Options, apps []macos.AppBundle, qu
 	}
 
 	// 3. Exact Name or .app basename match.
+	var exactMatches []macos.AppBundle
 	for _, a := range apps {
 		base := strings.ToLower(strings.TrimSuffix(filepath.Base(a.Path), ".app"))
 		if strings.EqualFold(a.Name, ql) || strings.EqualFold(a.Name, qlNoExt) || base == qlNoExt {
-			return a, nil
+			exactMatches = append(exactMatches, a)
 		}
+	}
+	if len(exactMatches) == 1 {
+		return exactMatches[0], nil
+	}
+	if len(exactMatches) > 1 {
+		labels := make([]string, 0, len(exactMatches))
+		for _, m := range exactMatches {
+			labels = append(labels, fmt.Sprintf("%s (%s)", m.Name, m.Path))
+		}
+		return macos.AppBundle{}, fmt.Errorf("ambiguous app query %q matches multiple apps: %s (pass an explicit path or BundleID)", query, strings.Join(labels, ", "))
 	}
 
 	// 4. Unique substring match.
@@ -682,11 +831,11 @@ func resolveTargetApp(ctx context.Context, o Options, apps []macos.AppBundle, qu
 		return matches[0], nil
 	}
 	if len(matches) > 1 {
-		var names []string
+		labels := make([]string, 0, len(matches))
 		for _, m := range matches {
-			names = append(names, m.Name)
+			labels = append(labels, fmt.Sprintf("%s (%s)", m.Name, m.Path))
 		}
-		return macos.AppBundle{}, fmt.Errorf("ambiguous app query %q matches multiple apps: %s", query, strings.Join(names, ", "))
+		return macos.AppBundle{}, fmt.Errorf("ambiguous app query %q matches multiple apps: %s (pass an explicit path or BundleID)", query, strings.Join(labels, ", "))
 	}
 	return macos.AppBundle{}, fmt.Errorf("application not found: %s", query)
 }

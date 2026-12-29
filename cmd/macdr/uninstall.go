@@ -221,6 +221,11 @@ func runUninstallFlow(ctx context.Context, gf *globalFlags, opts uninstall.Optio
 		}
 		ui.RenderUninstallPlan(os.Stdout, plan, opts.Purge)
 		fmt.Fprintln(os.Stdout, "  Mode: DRY-RUN (no files or services were modified)")
+		for _, m := range execRep.Mutations {
+			if m.Category == "empty_wrapper_dir" {
+				fmt.Fprintf(os.Stdout, "  Wrapper: would move empty directory to Trash: %s\n", m.Path)
+			}
+		}
 		if execRep.BrewAction != "" {
 			fmt.Fprintf(os.Stdout, "  Brew: %s\n", execRep.BrewAction)
 		}
