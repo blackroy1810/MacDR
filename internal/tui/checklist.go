@@ -34,6 +34,7 @@ type ChecklistModel struct {
 	Canceled     bool
 	ReturnToMenu bool
 	Interrupted  bool
+	ConfirmQuit  bool
 	Height       int
 }
 
@@ -62,6 +63,17 @@ func (m ChecklistModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.ensureVisible()
 	case tea.KeyMsg:
+		if m.ConfirmQuit {
+			switch msg.String() {
+			case "y", "Y", "enter":
+				m.Canceled = true
+				m.Interrupted = true
+				return m, tea.Quit
+			default:
+				m.ConfirmQuit = false
+				return m, nil
+			}
+		}
 		switch msg.String() {
 		case "up", "k":
 			if m.Cursor > 0 {
@@ -73,6 +85,10 @@ func (m ChecklistModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.Cursor++
 				m.ensureVisible()
 			}
+		case "pgdown", "ctrl+d":
+			m.Cursor, m.Offset = pageMove(m.Cursor, m.Offset, len(m.Items), m.Height, 1)
+		case "pgup", "ctrl+u":
+			m.Cursor, m.Offset = pageMove(m.Cursor, m.Offset, len(m.Items), m.Height, -1)
 		case " ":
 			if m.Cursor >= 0 && m.Cursor < len(m.Items) {
 				if !m.Items[m.Cursor].Locked {
@@ -104,9 +120,8 @@ func (m ChecklistModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.ReturnToMenu = true
 			return m, tea.Quit
 		case "ctrl+c":
-			m.Canceled = true
-			m.Interrupted = true
-			return m, tea.Quit
+			m.ConfirmQuit = true
+			return m, nil
 		}
 	}
 	return m, nil
@@ -195,10 +210,14 @@ func (m ChecklistModel) View() string {
 			}
 		}
 		if len(m.Items) > page {
-			b.WriteString(subtitleStyle.Render(fmt.Sprintf("\nShowing %d–%d of %d", m.Offset+1, end, len(m.Items))) + "\n")
+			b.WriteString(subtitleStyle.Render(fmt.Sprintf("\nShowing %d–%d of %d  •  PgUp/PgDn (Fn+↑/↓) or Ctrl+U/D: page", m.Offset+1, end, len(m.Items))) + "\n")
 		}
 	}
 
-	b.WriteString("\n" + helpStyle.Render("↑/↓ or j/k: move • Space: toggle • a: toggle all • Enter: confirm • ←/Backspace: back • q/Esc: main menu • Ctrl+C: exit") + "\n")
+	if m.ConfirmQuit {
+		b.WriteString("\n" + warnStyle.Render("Confirm quit? [y/Enter] Yes  [n/Esc] Cancel") + "\n")
+	} else {
+		b.WriteString("\n" + helpStyle.Render("↑/↓ or j/k: move • Space: toggle • a: toggle all • Enter: confirm • ←/Backspace: back • q/Esc: main menu • Ctrl+C: exit") + "\n")
+	}
 	return b.String()
 }
