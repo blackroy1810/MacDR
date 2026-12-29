@@ -39,8 +39,8 @@ func key(k string) tea.KeyMsg {
 
 func TestMenuNavigationAndSelection(t *testing.T) {
 	m := NewMenuModel(true)
-	if !strings.Contains(m.View(), "DRY-RUN") {
-		t.Fatalf("expected DRY-RUN badge in menu view")
+	if !strings.Contains(m.View(), "仅预览") {
+		t.Fatalf("expected 仅预览 badge in menu view")
 	}
 
 	nm, _ := m.Update(key("down"))
@@ -83,7 +83,7 @@ func TestMenuQuitConfirmation(t *testing.T) {
 		if cmd != nil || !m.ConfirmQuit || m.Quitted {
 			t.Fatalf("key %q should trigger ConfirmQuit without quitting: confirm=%v quitted=%v", k, m.ConfirmQuit, m.Quitted)
 		}
-		if !strings.Contains(m.View(), "Confirm quit?") {
+		if !strings.Contains(m.View(), "确认退出？") {
 			t.Fatalf("expected confirmation prompt in view after %q:\n%s", k, m.View())
 		}
 	}
@@ -134,7 +134,7 @@ func TestChecklistToggleLockedCannotBeSelectedAndConfirmCancel(t *testing.T) {
 		{ID: "3", Label: "Cache", Badge: "DIRECT", Bytes: 50_000, Selected: false},
 	}
 	m := NewChecklistModel("Test", "Subtitle", items)
-	if !strings.Contains(m.View(), "LOCKED") || !strings.Contains(m.View(), "Logic Pro installed") {
+	if !strings.Contains(m.View(), "已锁定") || !strings.Contains(m.View(), "Logic Pro installed") {
 		t.Fatalf("expected locked item clearly rendered")
 	}
 
@@ -340,12 +340,12 @@ func TestPickerWrapsLongPathAndBundleIDWithinTerminalWidth(t *testing.T) {
 		}
 		trimmed := strings.TrimSpace(line)
 		switch {
-		case strings.HasPrefix(trimmed, "Path: "):
+		case strings.HasPrefix(trimmed, "路径: "):
 			inPath, inID = true, false
-			pathParts = append(pathParts, strings.TrimPrefix(trimmed, "Path: "))
-		case strings.HasPrefix(trimmed, "ID:"):
+			pathParts = append(pathParts, strings.TrimPrefix(trimmed, "路径: "))
+		case strings.HasPrefix(trimmed, "标识:"):
 			inPath, inID = false, true
-			idParts = append(idParts, strings.TrimSpace(strings.TrimPrefix(trimmed, "ID:")))
+			idParts = append(idParts, strings.TrimSpace(strings.TrimPrefix(trimmed, "标识:")))
 		case trimmed == "":
 			inPath, inID = false, false
 		case inPath && strings.HasPrefix(line, "                    "):
@@ -419,7 +419,7 @@ func TestSpaceTreeBackNavigatesToRootThenParentMenu(t *testing.T) {
 	mc := m
 	nm, cmd = mc.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
 	mc = nm.(SpaceTreeModel)
-	if cmd != nil || !mc.ConfirmQuit || mc.Quitted || mc.Interrupted || !strings.Contains(mc.View(), "Confirm quit?") {
+	if cmd != nil || !mc.ConfirmQuit || mc.Quitted || mc.Interrupted || !strings.Contains(mc.View(), "确认退出？") {
 		t.Fatalf("space ctrl+c should show in-place quit confirm: confirm=%v quitted=%v interrupted=%v", mc.ConfirmQuit, mc.Quitted, mc.Interrupted)
 	}
 	nm, cmd = mc.Update(key("esc"))
@@ -457,7 +457,7 @@ func TestChecklistAndPickerBackKeys(t *testing.T) {
 	mc := NewChecklistModel("Title", "Sub", items)
 	nm, cmd := mc.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
 	mc = nm.(ChecklistModel)
-	if cmd != nil || !mc.ConfirmQuit || mc.Canceled || mc.Interrupted || !strings.Contains(mc.View(), "Confirm quit?") {
+	if cmd != nil || !mc.ConfirmQuit || mc.Canceled || mc.Interrupted || !strings.Contains(mc.View(), "确认退出？") {
 		t.Fatalf("checklist ctrl+c should confirm in-place: confirm=%v canceled=%v interrupted=%v", mc.ConfirmQuit, mc.Canceled, mc.Interrupted)
 	}
 	mc.Items[0].Selected = true
@@ -505,7 +505,7 @@ func TestChecklistAndPickerBackKeys(t *testing.T) {
 	pc = nm.(PickerModel)
 	nm, cmd = pc.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
 	pc = nm.(PickerModel)
-	if cmd != nil || !pc.ConfirmQuit || pc.Canceled || pc.Interrupted || !strings.Contains(pc.View(), "Confirm quit?") {
+	if cmd != nil || !pc.ConfirmQuit || pc.Canceled || pc.Interrupted || !strings.Contains(pc.View(), "确认退出？") {
 		t.Fatalf("picker ctrl+c should confirm in-place: confirm=%v canceled=%v interrupted=%v", pc.ConfirmQuit, pc.Canceled, pc.Interrupted)
 	}
 	nm, cmd = pc.Update(key("esc"))
@@ -536,8 +536,8 @@ func TestPickerSortBySizeDefaultAndToggle(t *testing.T) {
 			t.Fatalf("default order[%d]: got %q, want %q", i, m.Filtered[i].Name, w)
 		}
 	}
-	if !strings.Contains(m.View(), "Sort: Size ↓") {
-		t.Fatalf("expected Sort: Size ↓ in view:\n%s", m.View())
+	if !strings.Contains(m.View(), "排序: 体积 ↓") {
+		t.Fatalf("expected 排序: 体积 ↓ in view:\n%s", m.View())
 	}
 
 	// Toggle with Tab -> Name ↑.
@@ -552,8 +552,8 @@ func TestPickerSortBySizeDefaultAndToggle(t *testing.T) {
 			t.Fatalf("name order[%d]: got %q, want %q", i, m.Filtered[i].Name, w)
 		}
 	}
-	if !strings.Contains(m.View(), "Sort: Name ↑") {
-		t.Fatalf("expected Sort: Name ↑ in view:\n%s", m.View())
+	if !strings.Contains(m.View(), "排序: 名称 ↑") {
+		t.Fatalf("expected 排序: 名称 ↑ in view:\n%s", m.View())
 	}
 
 	// Filtering preserves Name ↑ sort.
@@ -609,7 +609,7 @@ func TestSpaceTreeSortToggleAndPersistAcrossDirs(t *testing.T) {
 	// Toggle to Name ↑.
 	nm, _ := m.Update(key("s"))
 	m = nm.(SpaceTreeModel)
-	if m.Sort != SortByNameAsc || m.Entries[0].Path != alpha || !strings.Contains(m.View(), "Sort: Name ↑") {
+	if m.Sort != SortByNameAsc || m.Entries[0].Path != alpha || !strings.Contains(m.View(), "排序: 名称 ↑") {
 		t.Fatalf("expected Name ↑ order (alpha first) after s: sort=%v entries=%+v", m.Sort, m.Entries)
 	}
 
@@ -641,7 +641,7 @@ func TestScrollableViewsPagination(t *testing.T) {
 	}
 	pm := NewPickerModel(apps)
 	pm.Height = page
-	if v := pm.View(); !strings.Contains(v, "Showing 1–10 of 35") || !strings.Contains(v, "PgUp/PgDn") {
+	if v := pm.View(); !strings.Contains(v, "第 1–10 项，共 35 项") || !strings.Contains(v, "PgUp/PgDn") {
 		t.Fatalf("expected pagination hint in picker view:\n%s", v)
 	}
 	nm, _ := pm.Update(tea.KeyMsg{Type: tea.KeyPgDown})
@@ -683,7 +683,7 @@ func TestScrollableViewsPagination(t *testing.T) {
 	}
 	sm := NewSpaceTreeModel(context.Background(), space.Report{TopDirs: entries}, "/tmp", nil)
 	sm.Height = page
-	if v := sm.View(); !strings.Contains(v, "Showing 1–10 of 35") || !strings.Contains(v, "PgUp/PgDn") {
+	if v := sm.View(); !strings.Contains(v, "第 1–10 项，共 35 项") || !strings.Contains(v, "PgUp/PgDn") {
 		t.Fatalf("expected pagination hint in space tree view:\n%s", v)
 	}
 	nm, _ = sm.Update(tea.KeyMsg{Type: tea.KeyPgDown})
@@ -704,7 +704,7 @@ func TestScrollableViewsPagination(t *testing.T) {
 	}
 	cm := NewChecklistModel("Title", "Sub", items)
 	cm.Height = page
-	if v := cm.View(); !strings.Contains(v, "Showing 1–10 of 35") || !strings.Contains(v, "PgUp/PgDn") {
+	if v := cm.View(); !strings.Contains(v, "第 1–10 项，共 35 项") || !strings.Contains(v, "PgUp/PgDn") {
 		t.Fatalf("expected pagination hint in checklist view:\n%s", v)
 	}
 	nm, _ = cm.Update(tea.KeyMsg{Type: tea.KeyCtrlD})

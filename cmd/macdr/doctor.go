@@ -15,7 +15,7 @@ func newDoctorCmd(gf *globalFlags) *cobra.Command {
 	var fix bool
 	cmd := &cobra.Command{
 		Use:   "doctor",
-		Short: "Audit the 6 workstation baselines (telemetry, timemachine, spotlight, power, write_pim, misc)",
+		Short: "检查 6 项工作站基线（telemetry、timemachine、spotlight、power、write_pim、misc）",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg, _, err := gf.loadConfig()
 			if err != nil {
@@ -30,7 +30,7 @@ func newDoctorCmd(gf *globalFlags) *cobra.Command {
 						confirmFn = func(_ doctor.CheckResult) bool { return false }
 					} else {
 						confirmFn = func(c doctor.CheckResult) bool {
-							prompt := fmt.Sprintf("Apply %s (%s)?\n  %s\nConfirm", c.FixID, c.Name, c.FixPreview)
+							prompt := fmt.Sprintf("是否应用修复 %s（%s）？\n  %s\n确认", c.FixID, c.Name, c.FixPreview)
 							return promptConfirm(os.Stdin, os.Stderr, prompt)
 						}
 					}
@@ -44,6 +44,6 @@ func newDoctorCmd(gf *globalFlags) *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().BoolVar(&fix, "fix", false, "preview (--dry-run) or interactively apply fixes for WARN/FAIL checks")
+	cmd.Flags().BoolVar(&fix, "fix", false, "预览（--dry-run）或交互式修复 WARN/FAIL 检查项")
 	return cmd
 }

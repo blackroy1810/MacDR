@@ -76,7 +76,7 @@ func (m SpaceTreeModel) loadDirCmd(dir string) tea.Cmd {
 	ctx := m.Ctx
 	return func() tea.Msg {
 		if scan == nil {
-			return dirLoadedMsg{dir: dir, err: fmt.Errorf("directory scanner not configured")}
+			return dirLoadedMsg{dir: dir, err: fmt.Errorf("未配置目录扫描器")}
 		}
 		entries, err := scan(ctx, dir)
 		return dirLoadedMsg{dir: dir, entries: entries, err: err}
@@ -201,37 +201,37 @@ func (m *SpaceTreeModel) ensureVisible() {
 
 func (m SpaceTreeModel) View() string {
 	var b strings.Builder
-	b.WriteString(titleStyle.Render("macdr space — Interactive APFS Explorer") + "\n")
+	b.WriteString(titleStyle.Render("macdr space — APFS 交互式空间浏览器") + "\n")
 
 	apfs := m.Report.APFS
-	b.WriteString(fmt.Sprintf("APFS  Total: %s | Used: %s | Avail: %s | Free(df): %s | Purgeable: %s\n",
+	b.WriteString(fmt.Sprintf("APFS  总计: %s | 已用: %s | 可用: %s | 空闲(df): %s | 可清除: %s\n",
 		types.FormatBytesDecimal(apfs.TotalBytes),
 		types.FormatBytesDecimal(apfs.SystemUsedBytes),
 		types.FormatBytesDecimal(apfs.SystemAvailableBytes),
 		types.FormatBytesDecimal(apfs.DFPhysicalFreeBytes),
 		types.FormatBytesDecimal(apfs.PurgeableBytes)))
 
-	smartSummary := "n/a"
+	smartSummary := "不可用"
 	if m.Report.SMART.Available {
-		smartSummary = fmt.Sprintf("%s (wear %d%%, %d°C)", m.Report.SMART.OverallHealth, m.Report.SMART.PercentageUsed, m.Report.SMART.TemperatureC)
+		smartSummary = fmt.Sprintf("%s (损耗 %d%%, %d°C)", m.Report.SMART.OverallHealth, m.Report.SMART.PercentageUsed, m.Report.SMART.TemperatureC)
 	}
 	snapSummary := fmt.Sprintf("%d", m.Report.Snapshots.Count)
 	if m.Report.SnapshotWarning {
 		snapSummary = warnStyle.Render(snapSummary + " ⚠")
 	}
-	b.WriteString(fmt.Sprintf("Swap: %s used | SMART: %s | Snapshots: %s\n",
+	b.WriteString(fmt.Sprintf("交换分区: 已用 %s | SSD 健康: %s | 本地快照: %s\n",
 		types.FormatBytesDecimal(m.Report.Swap.UsedBytes), smartSummary, snapSummary))
 
-	b.WriteString("\n" + subtitleStyle.Render(fmt.Sprintf("Dir: %s   •   Sort: %s (s)", m.CurrentDir, m.Sort.Label())) + "\n")
+	b.WriteString("\n" + subtitleStyle.Render(fmt.Sprintf("目录: %s   •   排序: %s (s)", m.CurrentDir, m.Sort.Label())) + "\n")
 	if m.Loading {
-		b.WriteString(warnStyle.Render("Loading directory...") + "\n")
+		b.WriteString(warnStyle.Render("正在扫描目录...") + "\n")
 	}
 	if m.Err != "" {
-		b.WriteString(lockedStyle.Render("Error: "+m.Err) + "\n")
+		b.WriteString(lockedStyle.Render("错误: "+m.Err) + "\n")
 	}
 
 	if len(m.Entries) == 0 {
-		b.WriteString(subtitleStyle.Render("  (empty directory)") + "\n")
+		b.WriteString(subtitleStyle.Render("  (空目录)") + "\n")
 	} else {
 		var maxBytes uint64 = 1
 		for _, e := range m.Entries {
@@ -262,14 +262,14 @@ func (m SpaceTreeModel) View() string {
 			b.WriteString(fmt.Sprintf("%s%s %10s  %s\n", cursor, bar, types.FormatBytesDecimal(e.Bytes), name))
 		}
 		if len(m.Entries) > page {
-			b.WriteString(subtitleStyle.Render(fmt.Sprintf("\nShowing %d–%d of %d  •  PgUp/PgDn (Fn+↑/↓) or Ctrl+U/D: page", m.Offset+1, end, len(m.Entries))) + "\n")
+			b.WriteString(subtitleStyle.Render(fmt.Sprintf("\n第 %d–%d 项，共 %d 项  •  PgUp/PgDn (Fn+↑/↓) 或 Ctrl+U/D: 翻页", m.Offset+1, end, len(m.Entries))) + "\n")
 		}
 	}
 
 	if m.ConfirmQuit {
-		b.WriteString("\n" + warnStyle.Render("Confirm quit? [y/Enter] Yes  [n/Esc] Cancel") + "\n")
+		b.WriteString("\n" + warnStyle.Render("确认退出？ [y/回车] 退出  [n/Esc] 取消") + "\n")
 	} else {
-		b.WriteString("\n" + helpStyle.Render("↑/↓ or j/k: move • Enter/→/l: drill in • ←/Backspace: back • s: sort • q/Esc: main menu • Ctrl+C: exit") + "\n")
+		b.WriteString("\n" + helpStyle.Render("↑/↓ 或 j/k: 移动 • 回车/→/l: 进入 • ←/Backspace: 返回上级 • s: 切换排序 • q/Esc: 主菜单 • Ctrl+C: 退出") + "\n")
 	}
 	return b.String()
 }

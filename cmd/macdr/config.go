@@ -14,12 +14,12 @@ import (
 func newConfigCmd(gf *globalFlags) *cobra.Command {
 	cfgCmd := &cobra.Command{
 		Use:   "config",
-		Short: "Inspect or initialize the declarative YAML baseline configuration",
+		Short: "查看或初始化声明式 YAML 基线配置文件",
 	}
 
 	initCmd := &cobra.Command{
 		Use:   "init",
-		Short: "Create the default ~/.config/macdr/config.yaml if missing",
+		Short: "若不存在，则创建默认 ~/.config/macdr/config.yaml",
 		RunE: func(_ *cobra.Command, _ []string) error {
 			if gf.configPath != "" {
 				if err := os.Setenv("MACDR_CONFIG", gf.configPath); err != nil {
@@ -37,9 +37,9 @@ func newConfigCmd(gf *globalFlags) *cobra.Command {
 				}))
 			}
 			if created {
-				fmt.Fprintf(os.Stdout, "Initialized default config: %s\n", path)
+				fmt.Fprintf(os.Stdout, "已初始化默认配置: %s\n", path)
 			} else {
-				fmt.Fprintf(os.Stdout, "Config already exists: %s\n", path)
+				fmt.Fprintf(os.Stdout, "配置文件已存在: %s\n", path)
 			}
 			return nil
 		},
@@ -47,7 +47,7 @@ func newConfigCmd(gf *globalFlags) *cobra.Command {
 
 	showCmd := &cobra.Command{
 		Use:   "show",
-		Short: "Display the active configuration and resolved path",
+		Short: "显示当前生效的配置及文件路径",
 		RunE: func(_ *cobra.Command, _ []string) error {
 			cfg, path, err := gf.loadConfig()
 			if err != nil {

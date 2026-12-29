@@ -32,7 +32,7 @@ func TestRenderUninstallAndOrphans(t *testing.T) {
 	}
 	RenderUninstallPlan(&buf, plan, false)
 	out := buf.String()
-	for _, want := range []string{"DemoApp", "BREW", "DIRECT", "PROTECTED", "Apple Loops", "com.example.demo.pkg"} {
+	for _, want := range []string{"DemoApp", "BREW", "直删", "已保护", "Apple Loops", "com.example.demo.pkg"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("RenderUninstallPlan missing %q in:\n%s", want, out)
 		}
@@ -56,8 +56,8 @@ func TestRenderUninstallAndOrphans(t *testing.T) {
 		Orphans:     []uninstall.Artifact{{Path: "/tmp/ghost", Domain: "user", Mode: safety.ModeTrash, Bytes: 2_000_000}},
 		TotalBytes:  2_000_000,
 	}, true)
-	if !strings.Contains(buf.String(), "Scanned apps: 42") || !strings.Contains(buf.String(), "/tmp/ghost") {
-		t.Errorf("RenderOrphans missing expected output")
+	if !strings.Contains(buf.String(), "已扫描应用: 42") || !strings.Contains(buf.String(), "/tmp/ghost") {
+		t.Errorf("RenderOrphans missing expected output:\n%s", buf.String())
 	}
 }
 
