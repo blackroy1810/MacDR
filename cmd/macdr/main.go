@@ -49,13 +49,11 @@ func newRootCmd() *cobra.Command {
 				return cmd.Help()
 			}
 			ctx := cmd.Context()
-			pendingQuitConfirm := false
 			for {
 				if ctx.Err() != nil {
 					return nil
 				}
-				action, err := tui.RunMainMenuWithQuitConfirm(gf.dryRun, pendingQuitConfirm)
-				pendingQuitConfirm = false
+				action, err := tui.RunMainMenu(gf.dryRun)
 				if err != nil {
 					return err
 				}
@@ -74,8 +72,7 @@ func newRootCmd() *cobra.Command {
 				case tui.ActionSpace:
 					if err := runSpaceWorkflow(ctx, gf, cfg, "", 20, true); err != nil {
 						if errors.Is(err, tui.ErrInterrupted) {
-							pendingQuitConfirm = true
-							continue
+							return nil
 						}
 						return err
 					}
@@ -131,8 +128,7 @@ func newRootCmd() *cobra.Command {
 					}, "", false, nil)
 					if uerr != nil {
 						if errors.Is(uerr, tui.ErrInterrupted) {
-							pendingQuitConfirm = true
-							continue
+							return nil
 						}
 						return uerr
 					}
@@ -151,8 +147,7 @@ func newRootCmd() *cobra.Command {
 					}, false, nil)
 					if oerr != nil {
 						if errors.Is(oerr, tui.ErrInterrupted) {
-							pendingQuitConfirm = true
-							continue
+							return nil
 						}
 						return oerr
 					}

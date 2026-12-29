@@ -43,6 +43,7 @@ type SpaceTreeModel struct {
 	Err         string
 	Quitted     bool
 	Interrupted bool
+	ConfirmQuit bool
 	ScanFn      ScanDirFn
 	history     []string
 }
@@ -105,6 +106,17 @@ func (m SpaceTreeModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.Cursor = 0
 		m.Offset = 0
 	case tea.KeyMsg:
+		if m.ConfirmQuit {
+			switch msg.String() {
+			case "y", "Y", "enter":
+				m.Quitted = true
+				m.Interrupted = true
+				return m, tea.Quit
+			default:
+				m.ConfirmQuit = false
+				return m, nil
+			}
+		}
 		switch msg.String() {
 		case "up", "k":
 			if m.Cursor > 0 {
@@ -116,6 +128,10 @@ func (m SpaceTreeModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.Cursor++
 				m.ensureVisible()
 			}
+		case "pgdown", "ctrl+d":
+			m.Cursor, m.Offset = pageMove(m.Cursor, m.Offset, len(m.Entries), m.Height, 1)
+		case "pgup", "ctrl+u":
+			m.Cursor, m.Offset = pageMove(m.Cursor, m.Offset, len(m.Entries), m.Height, -1)
 		case "enter", "right", "l":
 			if m.Loading || m.Cursor < 0 || m.Cursor >= len(m.Entries) {
 				return m, nil
@@ -160,9 +176,8 @@ func (m SpaceTreeModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.Quitted = true
 			return m, tea.Quit
 		case "ctrl+c":
-			m.Quitted = true
-			m.Interrupted = true
-			return m, tea.Quit
+			m.ConfirmQuit = true
+			return m, nil
 		}
 	}
 	return m, nil
@@ -247,11 +262,15 @@ func (m SpaceTreeModel) View() string {
 			b.WriteString(fmt.Sprintf("%s%s %10s  %s\n", cursor, bar, types.FormatBytesDecimal(e.Bytes), name))
 		}
 		if len(m.Entries) > page {
-			b.WriteString(subtitleStyle.Render(fmt.Sprintf("\nShowing %d–%d of %d", m.Offset+1, end, len(m.Entries))) + "\n")
+			b.WriteString(subtitleStyle.Render(fmt.Sprintf("\nShowing %d–%d of %d  •  PgUp/PgDn (Fn+↑/↓) or Ctrl+U/D: page", m.Offset+1, end, len(m.Entries))) + "\n")
 		}
 	}
 
-	b.WriteString("\n" + helpStyle.Render("↑/↓ or j/k: move • Enter/→/l: drill in • ←/Backspace: back • s: sort • q/Esc: main menu • Ctrl+C: exit") + "\n")
+	if m.ConfirmQuit {
+		b.WriteString("\n" + warnStyle.Render("Confirm quit? [y/Enter] Yes  [n/Esc] Cancel") + "\n")
+	} else {
+		b.WriteString("\n" + helpStyle.Render("↑/↓ or j/k: move • Enter/→/l: drill in • ←/Backspace: back • s: sort • q/Esc: main menu • Ctrl+C: exit") + "\n")
+	}
 	return b.String()
 }
 

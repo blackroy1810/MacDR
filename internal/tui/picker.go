@@ -25,6 +25,7 @@ type PickerModel struct {
 	Selected    *macos.AppBundle
 	Canceled    bool
 	Interrupted bool
+	ConfirmQuit bool
 	Sort        SortMode
 	Height      int
 	Width      int
@@ -126,6 +127,22 @@ func (m PickerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.ensureVisible()
 		return m, tea.ClearScreen
 	case tea.KeyMsg:
+		if m.ConfirmQuit {
+			switch msg.Type {
+			case tea.KeyEnter:
+				m.Canceled = true
+				m.Interrupted = true
+				return m, tea.Quit
+			default:
+				if msg.String() == "y" || msg.String() == "Y" {
+					m.Canceled = true
+					m.Interrupted = true
+					return m, tea.Quit
+				}
+				m.ConfirmQuit = false
+				return m, nil
+			}
+		}
 		switch msg.Type {
 		case tea.KeyUp, tea.KeyCtrlP:
 			if m.Cursor > 0 {
@@ -137,6 +154,10 @@ func (m PickerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.Cursor++
 				m.ensureVisible()
 			}
+		case tea.KeyPgDown, tea.KeyCtrlD:
+			m.Cursor, m.Offset = pageMove(m.Cursor, m.Offset, len(m.Filtered), m.Height, 1)
+		case tea.KeyPgUp, tea.KeyCtrlU:
+			m.Cursor, m.Offset = pageMove(m.Cursor, m.Offset, len(m.Filtered), m.Height, -1)
 		case tea.KeyTab, tea.KeyCtrlS:
 			m.Sort = m.Sort.Toggle()
 			m.Cursor = 0
@@ -164,9 +185,8 @@ func (m PickerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.Canceled = true
 			return m, tea.Quit
 		case tea.KeyCtrlC:
-			m.Canceled = true
-			m.Interrupted = true
-			return m, tea.Quit
+			m.ConfirmQuit = true
+			return m, nil
 		case tea.KeyRunes:
 			m.Filter += string(msg.Runes)
 			m.applyFilter()
@@ -284,18 +304,26 @@ func (m PickerModel) View() string {
 			}
 		}
 		if len(m.Filtered) > page {
-			b.WriteString(subtitleStyle.Render(fmt.Sprintf("\nShowing %d–%d of %d", m.Offset+1, end, len(m.Filtered))) + "\n")
+			showingLine := fmt.Sprintf("Showing %d–%d of %d  •  PgUp/PgDn (Fn+↑/↓) or Ctrl+U/D: page", m.Offset+1, end, len(m.Filtered))
+			if maxLineWidth > 0 {
+				showingLine = truncateDisplayWidth(showingLine, maxLineWidth)
+			}
+			b.WriteString("\n" + subtitleStyle.Render(showingLine) + "\n")
 		}
 	}
 
-	helpText := "Type to filter • Backspace: erase/back • ↑/↓: move • Tab: sort • Enter: select • ←/Esc: main menu • Ctrl+C: exit"
-	helpLines := []string{helpText}
-	if maxLineWidth > 0 {
-		helpLines = wrapDisplayWidth(helpText, maxLineWidth)
-	}
-	b.WriteString("\n")
-	for _, hl := range helpLines {
-		b.WriteString(helpStyle.Render(hl) + "\n")
+	if m.ConfirmQuit {
+		b.WriteString("\n" + warnStyle.Render("Confirm quit? [y/Enter] Yes  [n/Esc] Cancel") + "\n")
+	} else {
+		helpText := "Type to filter • Backspace: erase/back • ↑/↓: move • Tab: sort • Enter: select • ←/Esc: main menu • Ctrl+C: exit"
+		helpLines := []string{helpText}
+		if maxLineWidth > 0 {
+			helpLines = wrapDisplayWidth(helpText, maxLineWidth)
+		}
+		b.WriteString("\n")
+		for _, hl := range helpLines {
+			b.WriteString(helpStyle.Render(hl) + "\n")
+		}
 	}
 
 	out := b.String()

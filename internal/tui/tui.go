@@ -77,17 +77,10 @@ func IsTTY(f *os.File) bool {
 
 // RunMainMenu launches the interactive main menu and returns the chosen action.
 func RunMainMenu(dryRun bool) (MenuAction, error) {
-	return RunMainMenuWithQuitConfirm(dryRun, false)
-}
-
-// RunMainMenuWithQuitConfirm launches the interactive main menu, optionally starting
-// with the inline quit confirmation prompt active (e.g. after Ctrl+C in a sub-view).
-func RunMainMenuWithQuitConfirm(dryRun, confirmQuit bool) (MenuAction, error) {
 	if !IsTTY(os.Stdin) || !IsTTY(os.Stdout) {
 		return ActionQuit, fmt.Errorf("interactive menu requires a TTY")
 	}
 	m := NewMenuModel(dryRun)
-	m.ConfirmQuit = confirmQuit
 	p := tea.NewProgram(m, tea.WithAltScreen())
 	final, err := p.Run()
 	if err != nil {
@@ -97,6 +90,42 @@ func RunMainMenuWithQuitConfirm(dryRun, confirmQuit bool) (MenuAction, error) {
 		return fm.Choice, nil
 	}
 	return ActionQuit, nil
+}
+
+// pageMove advances cursor and viewport offset by dir * pageSize, keeping both clamped
+// and ensuring cursor remains visible within [offset, offset+pageSize-1].
+func pageMove(cursor, offset, total, pageSize, dir int) (int, int) {
+	if total <= 0 {
+		return 0, 0
+	}
+	if pageSize <= 0 {
+		pageSize = 14
+	}
+	maxOffset := total - pageSize
+	if maxOffset < 0 {
+		maxOffset = 0
+	}
+	cursor += dir * pageSize
+	if cursor < 0 {
+		cursor = 0
+	}
+	if cursor >= total {
+		cursor = total - 1
+	}
+	offset += dir * pageSize
+	if offset < 0 {
+		offset = 0
+	}
+	if offset > maxOffset {
+		offset = maxOffset
+	}
+	if cursor < offset {
+		offset = cursor
+	}
+	if cursor >= offset+pageSize {
+		offset = cursor - pageSize + 1
+	}
+	return cursor, offset
 }
 
 // RunChecklist launches an interactive scrollable checklist and returns the updated items,

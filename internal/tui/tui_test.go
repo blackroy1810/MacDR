@@ -415,12 +415,24 @@ func TestSpaceTreeBackNavigatesToRootThenParentMenu(t *testing.T) {
 		}
 	}
 
-	// ctrl+c sets Quitted=true AND Interrupted=true.
+	// ctrl+c opens in-place quit confirmation without losing current directory.
 	mc := m
 	nm, cmd = mc.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
 	mc = nm.(SpaceTreeModel)
+	if cmd != nil || !mc.ConfirmQuit || mc.Quitted || mc.Interrupted || !strings.Contains(mc.View(), "Confirm quit?") {
+		t.Fatalf("space ctrl+c should show in-place quit confirm: confirm=%v quitted=%v interrupted=%v", mc.ConfirmQuit, mc.Quitted, mc.Interrupted)
+	}
+	nm, cmd = mc.Update(key("esc"))
+	mc = nm.(SpaceTreeModel)
+	if cmd != nil || mc.ConfirmQuit || mc.Quitted || mc.CurrentDir != root {
+		t.Fatalf("canceling space quit confirm should keep current dir: dir=%s confirm=%v quitted=%v", mc.CurrentDir, mc.ConfirmQuit, mc.Quitted)
+	}
+	nm, _ = mc.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	mc = nm.(SpaceTreeModel)
+	nm, cmd = mc.Update(key("enter"))
+	mc = nm.(SpaceTreeModel)
 	if cmd == nil || !mc.Quitted || !mc.Interrupted {
-		t.Fatalf("expected ctrl+c to set Interrupted=true: quitted=%v interrupted=%v", mc.Quitted, mc.Interrupted)
+		t.Fatalf("confirming space quit should set Interrupted=true: quitted=%v interrupted=%v", mc.Quitted, mc.Interrupted)
 	}
 }
 
@@ -445,8 +457,21 @@ func TestChecklistAndPickerBackKeys(t *testing.T) {
 	mc := NewChecklistModel("Title", "Sub", items)
 	nm, cmd := mc.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
 	mc = nm.(ChecklistModel)
+	if cmd != nil || !mc.ConfirmQuit || mc.Canceled || mc.Interrupted || !strings.Contains(mc.View(), "Confirm quit?") {
+		t.Fatalf("checklist ctrl+c should confirm in-place: confirm=%v canceled=%v interrupted=%v", mc.ConfirmQuit, mc.Canceled, mc.Interrupted)
+	}
+	mc.Items[0].Selected = true
+	nm, cmd = mc.Update(key("n"))
+	mc = nm.(ChecklistModel)
+	if cmd != nil || mc.ConfirmQuit || !mc.Items[0].Selected {
+		t.Fatalf("canceling checklist quit confirm must preserve selection")
+	}
+	nm, _ = mc.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	mc = nm.(ChecklistModel)
+	nm, cmd = mc.Update(key("y"))
+	mc = nm.(ChecklistModel)
 	if cmd == nil || !mc.Canceled || mc.ReturnToMenu || !mc.Interrupted {
-		t.Fatalf("checklist ctrl+c should set Interrupted=true: canceled=%v menu=%v interrupted=%v", mc.Canceled, mc.ReturnToMenu, mc.Interrupted)
+		t.Fatalf("confirming checklist quit should set Interrupted=true: canceled=%v menu=%v interrupted=%v", mc.Canceled, mc.ReturnToMenu, mc.Interrupted)
 	}
 
 	apps := []macos.AppBundle{{Name: "Demo", Path: "/Applications/Demo.app", Bytes: 100}}
@@ -474,12 +499,26 @@ func TestChecklistAndPickerBackKeys(t *testing.T) {
 	if cmd == nil || !pe.Canceled || pe.Interrupted {
 		t.Fatalf("picker backspace with empty filter should return to parent: canceled=%v interrupted=%v", pe.Canceled, pe.Interrupted)
 	}
-	// ctrl+c sets Interrupted=true.
+	// ctrl+c opens in-place quit confirmation without losing Filter.
 	pc := NewPickerModel(apps)
+	nm, _ = pc.Update(key("d"))
+	pc = nm.(PickerModel)
 	nm, cmd = pc.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
 	pc = nm.(PickerModel)
+	if cmd != nil || !pc.ConfirmQuit || pc.Canceled || pc.Interrupted || !strings.Contains(pc.View(), "Confirm quit?") {
+		t.Fatalf("picker ctrl+c should confirm in-place: confirm=%v canceled=%v interrupted=%v", pc.ConfirmQuit, pc.Canceled, pc.Interrupted)
+	}
+	nm, cmd = pc.Update(key("esc"))
+	pc = nm.(PickerModel)
+	if cmd != nil || pc.ConfirmQuit || pc.Filter != "d" {
+		t.Fatalf("canceling picker quit confirm must keep filter: filter=%q confirm=%v", pc.Filter, pc.ConfirmQuit)
+	}
+	nm, _ = pc.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	pc = nm.(PickerModel)
+	nm, cmd = pc.Update(key("enter"))
+	pc = nm.(PickerModel)
 	if cmd == nil || !pc.Canceled || !pc.Interrupted {
-		t.Fatalf("picker ctrl+c should set Interrupted=true: canceled=%v interrupted=%v", pc.Canceled, pc.Interrupted)
+		t.Fatalf("confirming picker quit should set Interrupted=true: canceled=%v interrupted=%v", pc.Canceled, pc.Interrupted)
 	}
 }
 
@@ -588,5 +627,94 @@ func TestSpaceTreeSortToggleAndPersistAcrossDirs(t *testing.T) {
 	m = nm.(SpaceTreeModel)
 	if m.Sort != SortBySizeDesc || m.Entries[0].Path != delta || m.Entries[1].Path != beta {
 		t.Fatalf("expected Size ↓ order (delta, beta) after s, got %+v", m.Entries)
+	}
+}
+
+func TestScrollableViewsPagination(t *testing.T) {
+	const total = 35
+	const page = 10
+
+	// PickerModel pagination
+	apps := make([]macos.AppBundle, total)
+	for i := 0; i < total; i++ {
+		apps[i] = macos.AppBundle{Name: "App", Path: filepath.Join("/Applications", strings.Repeat("a", i+1)+".app"), Bytes: uint64(total - i)}
+	}
+	pm := NewPickerModel(apps)
+	pm.Height = page
+	if v := pm.View(); !strings.Contains(v, "Showing 1–10 of 35") || !strings.Contains(v, "PgUp/PgDn") {
+		t.Fatalf("expected pagination hint in picker view:\n%s", v)
+	}
+	nm, _ := pm.Update(tea.KeyMsg{Type: tea.KeyPgDown})
+	pm = nm.(PickerModel)
+	if pm.Cursor != 10 || pm.Offset != 10 {
+		t.Fatalf("picker PgDn: got cursor=%d offset=%d, want 10,10", pm.Cursor, pm.Offset)
+	}
+	nm, _ = pm.Update(tea.KeyMsg{Type: tea.KeyCtrlD})
+	pm = nm.(PickerModel)
+	if pm.Cursor != 20 || pm.Offset != 20 {
+		t.Fatalf("picker Ctrl+D: got cursor=%d offset=%d, want 20,20", pm.Cursor, pm.Offset)
+	}
+	nm, _ = pm.Update(tea.KeyMsg{Type: tea.KeyPgDown})
+	pm = nm.(PickerModel)
+	nm, _ = pm.Update(tea.KeyMsg{Type: tea.KeyPgDown})
+	pm = nm.(PickerModel)
+	if pm.Cursor != 34 || pm.Offset != 25 {
+		t.Fatalf("picker PgDn clamp: got cursor=%d offset=%d, want 34,25", pm.Cursor, pm.Offset)
+	}
+	nm, _ = pm.Update(tea.KeyMsg{Type: tea.KeyPgUp})
+	pm = nm.(PickerModel)
+	if pm.Cursor != 24 || pm.Offset != 15 {
+		t.Fatalf("picker PgUp: got cursor=%d offset=%d, want 24,15", pm.Cursor, pm.Offset)
+	}
+	nm, _ = pm.Update(tea.KeyMsg{Type: tea.KeyCtrlU})
+	pm = nm.(PickerModel)
+	nm, _ = pm.Update(tea.KeyMsg{Type: tea.KeyCtrlU})
+	pm = nm.(PickerModel)
+	nm, _ = pm.Update(tea.KeyMsg{Type: tea.KeyCtrlU})
+	pm = nm.(PickerModel)
+	if pm.Cursor != 0 || pm.Offset != 0 {
+		t.Fatalf("picker Ctrl+U clamp: got cursor=%d offset=%d, want 0,0", pm.Cursor, pm.Offset)
+	}
+
+	// SpaceTreeModel pagination
+	entries := make([]space.PathEntry, total)
+	for i := 0; i < total; i++ {
+		entries[i] = space.PathEntry{Path: filepath.Join("/tmp", strings.Repeat("d", i+1)), Bytes: uint64(total - i)}
+	}
+	sm := NewSpaceTreeModel(context.Background(), space.Report{TopDirs: entries}, "/tmp", nil)
+	sm.Height = page
+	if v := sm.View(); !strings.Contains(v, "Showing 1–10 of 35") || !strings.Contains(v, "PgUp/PgDn") {
+		t.Fatalf("expected pagination hint in space tree view:\n%s", v)
+	}
+	nm, _ = sm.Update(tea.KeyMsg{Type: tea.KeyPgDown})
+	sm = nm.(SpaceTreeModel)
+	if sm.Cursor != 10 || sm.Offset != 10 {
+		t.Fatalf("space PgDn: got cursor=%d offset=%d, want 10,10", sm.Cursor, sm.Offset)
+	}
+	nm, _ = sm.Update(tea.KeyMsg{Type: tea.KeyCtrlU})
+	sm = nm.(SpaceTreeModel)
+	if sm.Cursor != 0 || sm.Offset != 0 {
+		t.Fatalf("space Ctrl+U: got cursor=%d offset=%d, want 0,0", sm.Cursor, sm.Offset)
+	}
+
+	// ChecklistModel pagination
+	items := make([]ChecklistItem, total)
+	for i := 0; i < total; i++ {
+		items[i] = ChecklistItem{ID: string(rune('a' + i%26)), Label: "Item", Bytes: uint64(i)}
+	}
+	cm := NewChecklistModel("Title", "Sub", items)
+	cm.Height = page
+	if v := cm.View(); !strings.Contains(v, "Showing 1–10 of 35") || !strings.Contains(v, "PgUp/PgDn") {
+		t.Fatalf("expected pagination hint in checklist view:\n%s", v)
+	}
+	nm, _ = cm.Update(tea.KeyMsg{Type: tea.KeyCtrlD})
+	cm = nm.(ChecklistModel)
+	if cm.Cursor != 10 || cm.Offset != 10 {
+		t.Fatalf("checklist Ctrl+D: got cursor=%d offset=%d, want 10,10", cm.Cursor, cm.Offset)
+	}
+	nm, _ = cm.Update(tea.KeyMsg{Type: tea.KeyPgUp})
+	cm = nm.(ChecklistModel)
+	if cm.Cursor != 0 || cm.Offset != 0 {
+		t.Fatalf("checklist PgUp: got cursor=%d offset=%d, want 0,0", cm.Cursor, cm.Offset)
 	}
 }
