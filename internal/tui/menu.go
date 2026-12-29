@@ -25,11 +25,11 @@ type menuEntry struct {
 }
 
 var defaultMenuEntries = []menuEntry{
-	{ActionDoctor, "Baseline Doctor", "Audit 6 macOS baselines (telemetry, Time Machine, Spotlight, power, PIM, misc)"},
-	{ActionSpace, "Space Explorer", "Inspect APFS 4-metric ledger, SMART health, snapshots & browse directories"},
-	{ActionClean, "Tiered Cleanup", "Preview and clean package managers, AI/desktop caches & stale projects"},
-	{ActionUninstall, "App Uninstaller", "5-signal clean removal with TeamID & shared-guard protection"},
-	{ActionOrphans, "Orphan Scanner", "Scan ~/Library for leftover files from previously removed apps"},
+	{ActionDoctor, "基线体检", "检查 6 项 macOS 系统基线（遥测、Time Machine、Spotlight、电源、PIM、杂项）"},
+	{ActionSpace, "空间分析", "查看 APFS 四维容量、SSD 健康、本地快照并交互式浏览目录"},
+	{ActionClean, "分级清理", "预览并清理包管理器、AI/桌面缓存及陈旧项目构建产物"},
+	{ActionUninstall, "应用卸载", "五信号深度卸载，支持 TeamID 与共享依赖双重保护"},
+	{ActionOrphans, "孤儿残留", "扫描 ~/Library 中已卸载应用的残留文件"},
 }
 
 // MenuModel is the BubbleTea model for the root interactive command menu.
@@ -90,12 +90,12 @@ func (m MenuModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m MenuModel) View() string {
 	var b strings.Builder
-	header := "macdr (mdr) — macOS Workstation Governance"
+	header := "macdr (mdr) — macOS 工作站维护工具"
 	if m.DryRun {
-		header += " [DRY-RUN]"
+		header += " [仅预览]"
 	}
 	b.WriteString(titleStyle.Render(header) + "\n")
-	b.WriteString(subtitleStyle.Render("Select a workflow to launch:") + "\n\n")
+	b.WriteString(subtitleStyle.Render("请选择要执行的功能：") + "\n\n")
 
 	for i, e := range m.entries {
 		prefix := "  "
@@ -109,9 +109,9 @@ func (m MenuModel) View() string {
 	}
 
 	if m.ConfirmQuit {
-		b.WriteString("\n" + warnStyle.Render("Confirm quit? [y/Enter] Yes  [n/Esc] Cancel") + "\n")
+		b.WriteString("\n" + warnStyle.Render("确认退出？ [y/回车] 退出  [n/Esc] 取消") + "\n")
 	} else {
-		b.WriteString("\n" + helpStyle.Render("↑/↓ or j/k: navigate • Enter: select • q/Esc/Ctrl+C: quit") + "\n")
+		b.WriteString("\n" + helpStyle.Render("↑/↓ 或 j/k: 移动 • 回车: 进入 • q/Esc/Ctrl+C: 退出") + "\n")
 	}
 	return b.String()
 }

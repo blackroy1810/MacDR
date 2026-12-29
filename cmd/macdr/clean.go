@@ -21,7 +21,7 @@ func newCleanCmd(gf *globalFlags) *cobra.Command {
 	)
 	cmd := &cobra.Command{
 		Use:   "clean",
-		Short: "Run tiered package manager, AI/desktop cache, and stale project artifact cleanup",
+		Short: "执行三级清理：包管理器、AI/桌面缓存及陈旧项目构建产物",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg, _, err := gf.loadConfig()
 			if err != nil {
@@ -58,10 +58,10 @@ func newCleanCmd(gf *globalFlags) *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().BoolVar(&includeProjects, "projects", false, "scan and clean stale project build artifacts (Tier 3)")
-	cmd.Flags().IntVar(&staleDays, "stale-days", 0, "inactivity threshold in days for --projects (0 uses config default)")
-	cmd.Flags().BoolVar(&includeGo, "go", false, "include `go clean -cache` in Tier 1")
-	cmd.Flags().BoolVar(&includeUV, "uv", false, "include `uv cache prune` in Tier 1")
-	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "auto-confirm Tier 3 stale project artifact deletions")
+	cmd.Flags().BoolVar(&includeProjects, "projects", false, "扫描并清理陈旧项目构建产物（第三层）")
+	cmd.Flags().IntVar(&staleDays, "stale-days", 0, "--projects 的闲置天数阈值（0 表示使用配置默认值）")
+	cmd.Flags().BoolVar(&includeGo, "go", false, "在第一层包含 `go clean -cache`")
+	cmd.Flags().BoolVar(&includeUV, "uv", false, "在第一层包含 `uv cache prune`")
+	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "自动确认第三层陈旧项目产物删除")
 	return cmd
 }

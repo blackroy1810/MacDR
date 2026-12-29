@@ -25,7 +25,7 @@ func newUninstallCmd(gf *globalFlags) *cobra.Command {
 	)
 	cmd := &cobra.Command{
 		Use:   "uninstall [app]",
-		Short: "5-signal clean application uninstaller & orphaned residual scanner",
+		Short: "五信号深度应用卸载与孤儿残留扫描",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, _, err := gf.loadConfig()
@@ -60,10 +60,10 @@ func newUninstallCmd(gf *globalFlags) *cobra.Command {
 			return err
 		},
 	}
-	cmd.Flags().BoolVar(&orphans, "orphans", false, "scan and optionally clean orphaned ~/Library app residuals")
-	cmd.Flags().BoolVar(&purge, "purge", false, "permanently delete instead of default Trash-first relocation")
-	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "skip interactive checklist/confirmation")
-	cmd.Flags().StringArrayVar(&selectPaths, "select", nil, "explicit artifact/orphan path to remove in non-interactive mode (repeatable)")
+	cmd.Flags().BoolVar(&orphans, "orphans", false, "扫描并按需清理 ~/Library 中已卸载应用的残留文件")
+	cmd.Flags().BoolVar(&purge, "purge", false, "彻底删除（而非默认优先移入废纸篓）")
+	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "跳过交互式勾选/确认提示")
+	cmd.Flags().StringArrayVar(&selectPaths, "select", nil, "非交互模式下显式指定要移除的关联项/孤儿路径（可重复传入）")
 	return cmd
 }
 
@@ -81,7 +81,7 @@ func runOrphansFlow(ctx context.Context, gf *globalFlags, opts uninstall.Options
 
 	if yes || len(selectPaths) > 0 {
 		if len(selectPaths) == 0 {
-			return false, fmt.Errorf("refusing blind bulk deletion of all orphans with --yes; preview with --dry-run first and pass explicit --select <path> (or select interactively in a TTY)")
+			return false, fmt.Errorf("拒绝使用 --yes 盲删全部孤儿项；请先用 --dry-run 预览并显式传入 --select <路径>（或在 TTY 终端交互勾选）")
 		}
 		available := make(map[string]bool, len(rep.Orphans))
 		for _, o := range rep.Orphans {
@@ -91,17 +91,17 @@ func runOrphansFlow(ctx context.Context, gf *globalFlags, opts uninstall.Options
 		for _, raw := range selectPaths {
 			exp := config.ExpandPath(raw)
 			if !available[exp] {
-				return false, fmt.Errorf("requested --select path is not in scanned orphans: %s", exp)
+				return false, fmt.Errorf("--select 指定的路径不在本次扫描到的孤儿列表中: %s", exp)
 			}
 			selected[exp] = true
 		}
 		if gf.jsonOutput && !yes {
-			return false, fmt.Errorf("pass --yes (or --dry-run) with --json --select to execute orphan removal")
+			return false, fmt.Errorf("使用 --json --select 执行清理时请同时传入 --yes（或 --dry-run）")
 		}
 		if !yes && !gf.jsonOutput {
 			ui.RenderOrphans(os.Stdout, rep, false)
-			if !promptConfirm(os.Stdin, os.Stderr, fmt.Sprintf("Proceed removing %d selected orphan path(s)?", len(selected))) {
-				fmt.Fprintln(os.Stdout, "Canceled. No files were removed.")
+			if !promptConfirm(os.Stdin, os.Stderr, fmt.Sprintf("确认移除所选的 %d 个孤儿残留路径？", len(selected))) {
+				fmt.Fprintln(os.Stdout, "已取消，未删除任何文件。")
 				return false, nil
 			}
 		}
@@ -124,7 +124,7 @@ func runOrphansFlow(ctx context.Context, gf *globalFlags, opts uninstall.Options
 
 	if !interactive {
 		ui.RenderOrphans(os.Stdout, rep, false)
-		fmt.Fprintln(os.Stderr, "No changes made (non-interactive terminal). Pass explicit --select <path> or run in a TTY to select orphans.")
+		fmt.Fprintln(os.Stderr, "未执行任何修改（非交互式终端）。请显式传入 --select <路径> 或在 TTY 终端中交互选择。")
 		return true, nil
 	}
 	items := make([]tui.ChecklistItem, 0, len(rep.Orphans))
@@ -143,8 +143,8 @@ func runOrphansFlow(ctx context.Context, gf *globalFlags, opts uninstall.Options
 		})
 	}
 	updated, confirmed, err := tui.RunChecklist(
-		"macdr uninstall --orphans — Select Residuals",
-		"All items start unchecked. Space to select, Enter to confirm removal.",
+		"macdr 孤儿残留 — 选择要清理的残留项",
+		"默认全部不勾选。空格勾选，回车确认清理。",
 		items,
 	)
 	if err != nil {
@@ -154,7 +154,7 @@ func runOrphansFlow(ctx context.Context, gf *globalFlags, opts uninstall.Options
 		return false, err
 	}
 	if !confirmed {
-		fmt.Fprintln(os.Stdout, "Canceled. No files were removed.")
+		fmt.Fprintln(os.Stdout, "已取消，未删除任何文件。")
 		return false, nil
 	}
 	selected := make(map[string]bool)
@@ -164,7 +164,7 @@ func runOrphansFlow(ctx context.Context, gf *globalFlags, opts uninstall.Options
 		}
 	}
 	if len(selected) == 0 {
-		fmt.Fprintln(os.Stdout, "No items selected. Nothing removed.")
+		fmt.Fprintln(os.Stdout, "未选择任何项目，未删除任何文件。")
 		return false, nil
 	}
 	rep = uninstall.ExecuteOrphans(ctx, opts, rep, selected)
@@ -177,11 +177,11 @@ func runUninstallFlow(ctx context.Context, gf *globalFlags, opts uninstall.Optio
 
 	if query == "" {
 		if !interactive {
-			return false, fmt.Errorf("missing app argument (usage: macdr uninstall <app> or run interactively in a TTY)")
+			return false, fmt.Errorf("缺少应用参数（用法: macdr uninstall <应用名/路径> 或在 TTY 终端中交互选择）")
 		}
 		apps := uninstall.ListInstalledApps(ctx, opts)
 		if len(apps) == 0 {
-			fmt.Fprintln(os.Stdout, "No installed applications discovered.")
+			fmt.Fprintln(os.Stdout, "未发现已安装应用。")
 			return true, nil
 		}
 		for {
@@ -199,10 +199,10 @@ func runUninstallFlow(ctx context.Context, gf *globalFlags, opts uninstall.Optio
 			if gf.dryRun {
 				execRep := uninstall.ExecutePlan(ctx, opts, plan, nil)
 				ui.RenderUninstallPlan(os.Stdout, plan, opts.Purge)
-				fmt.Fprintln(os.Stdout, "  Mode: DRY-RUN (no files or services were modified)")
+				fmt.Fprintln(os.Stdout, "  模式: 仅预览（未修改任何文件或服务）")
 				for _, m := range execRep.Mutations {
 					if m.Category == "empty_wrapper_dir" {
-						fmt.Fprintf(os.Stdout, "  Wrapper: would move empty directory to Trash: %s\n", m.Path)
+						fmt.Fprintf(os.Stdout, "  空壳目录: 将移入废纸篓: %s\n", m.Path)
 					}
 				}
 				if execRep.BrewAction != "" {
@@ -217,12 +217,12 @@ func runUninstallFlow(ctx context.Context, gf *globalFlags, opts uninstall.Optio
 				return true, nil
 			}
 			items := buildUninstallChecklist(plan, opts.Purge)
-			subtitle := "Trash-first default. Protected items are strictly locked."
+			subtitle := "默认优先移入废纸篓，受保护项已严格锁定。"
 			if opts.Purge {
-				subtitle = "PURGE MODE: selected items will be permanently deleted!"
+				subtitle = "彻底删除模式：所选项将被永久删除且无法恢复！"
 			}
 			updated, confirmed, err := tui.RunChecklist(
-				fmt.Sprintf("macdr uninstall — %s", plan.App.Name),
+				fmt.Sprintf("macdr 应用卸载 — %s", plan.App.Name),
 				subtitle,
 				items,
 			)
@@ -244,7 +244,7 @@ func runUninstallFlow(ctx context.Context, gf *globalFlags, opts uninstall.Optio
 				}
 			}
 			if len(selected) == 0 {
-				fmt.Fprintln(os.Stdout, "No items selected. Nothing removed.")
+				fmt.Fprintln(os.Stdout, "未选择任何项目，未删除任何文件。")
 				return false, nil
 			}
 			execRep := uninstall.ExecutePlan(ctx, opts, plan, selected)
@@ -272,10 +272,10 @@ func runUninstallFlow(ctx context.Context, gf *globalFlags, opts uninstall.Optio
 		for _, raw := range selectPaths {
 			exp := config.ExpandPath(raw)
 			if protected[exp] {
-				return false, fmt.Errorf("requested --select path is protected and cannot be removed: %s", exp)
+				return false, fmt.Errorf("--select 指定的路径受保护，禁止移除: %s", exp)
 			}
 			if !available[exp] {
-				return false, fmt.Errorf("requested --select path is not in uninstall plan artifacts: %s", exp)
+				return false, fmt.Errorf("--select 指定的路径不在本次卸载计划关联项中: %s", exp)
 			}
 			explicitSelected[exp] = true
 		}
@@ -290,10 +290,10 @@ func runUninstallFlow(ctx context.Context, gf *globalFlags, opts uninstall.Optio
 			}))
 		}
 		ui.RenderUninstallPlan(os.Stdout, plan, opts.Purge)
-		fmt.Fprintln(os.Stdout, "  Mode: DRY-RUN (no files or services were modified)")
+		fmt.Fprintln(os.Stdout, "  模式: 仅预览（未修改任何文件或服务）")
 		for _, m := range execRep.Mutations {
 			if m.Category == "empty_wrapper_dir" {
-				fmt.Fprintf(os.Stdout, "  Wrapper: would move empty directory to Trash: %s\n", m.Path)
+				fmt.Fprintf(os.Stdout, "  空壳目录: 将移入废纸篓: %s\n", m.Path)
 			}
 		}
 		if execRep.BrewAction != "" {
@@ -310,7 +310,7 @@ func runUninstallFlow(ctx context.Context, gf *globalFlags, opts uninstall.Optio
 
 	if gf.jsonOutput {
 		if len(explicitSelected) > 0 && !yes {
-			return false, fmt.Errorf("pass --yes (or --dry-run) with --json --select to execute app artifact removal")
+			return false, fmt.Errorf("使用 --json --select 执行应用卸载时请同时传入 --yes（或 --dry-run）")
 		}
 		if yes {
 			execRep := uninstall.ExecutePlan(ctx, opts, plan, explicitSelected)
@@ -322,8 +322,8 @@ func runUninstallFlow(ctx context.Context, gf *globalFlags, opts uninstall.Optio
 	if len(explicitSelected) > 0 {
 		if !yes {
 			ui.RenderUninstallPlan(os.Stdout, plan, opts.Purge)
-			if !promptConfirm(os.Stdin, os.Stderr, fmt.Sprintf("Proceed removing %d selected artifact(s) for %s?", len(explicitSelected), plan.App.Name)) {
-				fmt.Fprintln(os.Stdout, "Aborted. No files were removed.")
+			if !promptConfirm(os.Stdin, os.Stderr, fmt.Sprintf("确认移除 %s 所选的 %d 个关联项？", plan.App.Name, len(explicitSelected))) {
+				fmt.Fprintln(os.Stdout, "已中止，未删除任何文件。")
 				return false, nil
 			}
 		}
@@ -340,12 +340,12 @@ func runUninstallFlow(ctx context.Context, gf *globalFlags, opts uninstall.Optio
 
 	if interactive {
 		items := buildUninstallChecklist(plan, opts.Purge)
-		subtitle := "Trash-first default. Protected items are strictly locked."
+		subtitle := "默认优先移入废纸篓，受保护项已严格锁定。"
 		if opts.Purge {
-			subtitle = "PURGE MODE: selected items will be permanently deleted!"
+			subtitle = "彻底删除模式：所选项将被永久删除且无法恢复！"
 		}
 		updated, confirmed, err := tui.RunChecklist(
-			fmt.Sprintf("macdr uninstall — %s", plan.App.Name),
+			fmt.Sprintf("macdr 应用卸载 — %s", plan.App.Name),
 			subtitle,
 			items,
 		)
@@ -356,7 +356,7 @@ func runUninstallFlow(ctx context.Context, gf *globalFlags, opts uninstall.Optio
 			return false, err
 		}
 		if !confirmed {
-			fmt.Fprintln(os.Stdout, "Canceled. No files were removed.")
+			fmt.Fprintln(os.Stdout, "已取消，未删除任何文件。")
 			return false, nil
 		}
 		selected := make(map[string]bool)
@@ -366,7 +366,7 @@ func runUninstallFlow(ctx context.Context, gf *globalFlags, opts uninstall.Optio
 			}
 		}
 		if len(selected) == 0 {
-			fmt.Fprintln(os.Stdout, "No items selected. Nothing removed.")
+			fmt.Fprintln(os.Stdout, "未选择任何项目，未删除任何文件。")
 			return false, nil
 		}
 		execRep := uninstall.ExecutePlan(ctx, opts, plan, selected)
@@ -376,8 +376,8 @@ func runUninstallFlow(ctx context.Context, gf *globalFlags, opts uninstall.Optio
 
 	// Non-TTY live prompt fallback.
 	ui.RenderUninstallPlan(os.Stdout, plan, opts.Purge)
-	if !promptConfirm(os.Stdin, os.Stderr, fmt.Sprintf("Proceed uninstalling %s?", plan.App.Name)) {
-		fmt.Fprintln(os.Stdout, "Aborted. No files were removed.")
+	if !promptConfirm(os.Stdin, os.Stderr, fmt.Sprintf("确认卸载 %s？", plan.App.Name)) {
+		fmt.Fprintln(os.Stdout, "已中止，未删除任何文件。")
 		return false, nil
 	}
 	execRep := uninstall.ExecutePlan(ctx, opts, plan, nil)

@@ -40,8 +40,8 @@ func newRootCmd() *cobra.Command {
 	root := &cobra.Command{
 		Use:           "macdr",
 		Aliases:       []string{"mdr"},
-		Short:         "macdr (mdr) — Personal macOS workstation maintenance & baseline doctor",
-		Long:          "macdr (symlink alias: mdr) audits APFS storage, enforces a 6-domain workstation baseline, runs safe tiered cleanups, and performs 5-signal clean app uninstalls.",
+		Short:         "macdr (mdr) — 个人 macOS 工作站维护与基线体检工具",
+		Long:          "macdr（软链别名：mdr）提供 APFS 存储分析、6 域工作站基线体检、三层分级安全清理，以及五信号深度应用卸载与孤儿残留扫描。",
 		SilenceErrors: true,
 		SilenceUsage:  true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -94,8 +94,8 @@ func newRootCmd() *cobra.Command {
 						waitReturnToMenu(os.Stdin, os.Stderr)
 						continue
 					}
-					if !promptConfirm(os.Stdin, os.Stderr, "Proceed with live cleanup (Tier 1 & Tier 2)?") {
-						fmt.Fprintln(os.Stdout, "Canceled. No files were removed.")
+					if !promptConfirm(os.Stdin, os.Stderr, "是否继续执行实时清理（第一层与第二层）？") {
+						fmt.Fprintln(os.Stdout, "已取消，未删除任何文件。")
 						waitReturnToMenu(os.Stdin, os.Stderr)
 						continue
 					}
@@ -161,9 +161,9 @@ func newRootCmd() *cobra.Command {
 		},
 	}
 
-	root.PersistentFlags().BoolVar(&gf.dryRun, "dry-run", false, "preview all actions with strictly zero mutations")
-	root.PersistentFlags().BoolVar(&gf.jsonOutput, "json", false, "emit strictly valid JSON wrapped in Envelope to stdout")
-	root.PersistentFlags().StringVar(&gf.configPath, "config", "", "override config YAML path (defaults to ~/.config/macdr/config.yaml)")
+	root.PersistentFlags().BoolVar(&gf.dryRun, "dry-run", false, "仅预览所有操作，严格保证零文件改动")
+	root.PersistentFlags().BoolVar(&gf.jsonOutput, "json", false, "向标准输出打印符合 Envelope 契约的纯 JSON")
+	root.PersistentFlags().StringVar(&gf.configPath, "config", "", "覆盖配置文件 YAML 路径（默认 ~/.config/macdr/config.yaml）")
 
 	root.AddCommand(
 		newSpaceCmd(gf),

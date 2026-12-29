@@ -21,7 +21,7 @@ func newSpaceCmd(gf *globalFlags) *cobra.Command {
 	)
 	cmd := &cobra.Command{
 		Use:   "space [path]",
-		Short: "Analyze APFS capacity, swap, SSD SMART health, snapshots, and top directories",
+		Short: "分析 APFS 四维容量、交换分区、SSD SMART 健康、快照及大目录排行",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, _, err := gf.loadConfig()
@@ -39,8 +39,8 @@ func newSpaceCmd(gf *globalFlags) *cobra.Command {
 			return err
 		},
 	}
-	cmd.Flags().IntVar(&topN, "top", 20, "maximum number of top directories to display")
-	cmd.Flags().BoolVar(&useTUI, "tui", false, "launch interactive BubbleTea directory drill-down explorer")
+	cmd.Flags().IntVar(&topN, "top", 20, "最多显示的大目录数量")
+	cmd.Flags().BoolVar(&useTUI, "tui", false, "启动交互式目录钻取空间浏览器")
 	return cmd
 }
 

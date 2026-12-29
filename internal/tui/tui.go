@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"syscall"
 	"unsafe"
 
@@ -46,9 +47,18 @@ const (
 // Label returns a concise display label for the sort mode.
 func (s SortMode) Label() string {
 	if s == SortByNameAsc {
-		return "Name ↑"
+		return "名称 ↑"
 	}
-	return "Size ↓"
+	return "体积 ↓"
+}
+
+// padRightWidth pads s with ASCII spaces until its terminal display width reaches width.
+func padRightWidth(s string, width int) string {
+	w := lipgloss.Width(s)
+	if w >= width {
+		return s
+	}
+	return s + strings.Repeat(" ", width-w)
 }
 
 // Toggle switches between SortBySizeDesc and SortByNameAsc.
@@ -78,7 +88,7 @@ func IsTTY(f *os.File) bool {
 // RunMainMenu launches the interactive main menu and returns the chosen action.
 func RunMainMenu(dryRun bool) (MenuAction, error) {
 	if !IsTTY(os.Stdin) || !IsTTY(os.Stdout) {
-		return ActionQuit, fmt.Errorf("interactive menu requires a TTY")
+		return ActionQuit, fmt.Errorf("交互式主菜单需要 TTY 终端")
 	}
 	m := NewMenuModel(dryRun)
 	p := tea.NewProgram(m, tea.WithAltScreen())
@@ -132,7 +142,7 @@ func pageMove(cursor, offset, total, pageSize, dir int) (int, int) {
 // whether the user confirmed (Enter), and any error.
 func RunChecklist(title, subtitle string, items []ChecklistItem) ([]ChecklistItem, bool, error) {
 	if !IsTTY(os.Stdin) || !IsTTY(os.Stdout) {
-		return items, false, fmt.Errorf("interactive checklist requires a TTY")
+		return items, false, fmt.Errorf("交互式勾选项需要 TTY 终端")
 	}
 	m := NewChecklistModel(title, subtitle, items)
 	p := tea.NewProgram(m, tea.WithAltScreen())
@@ -158,7 +168,7 @@ func RunChecklist(title, subtitle string, items []ChecklistItem) ([]ChecklistIte
 // RunAppPicker launches the searchable application picker and returns the selected AppBundle (or nil if canceled).
 func RunAppPicker(apps []macos.AppBundle) (*macos.AppBundle, error) {
 	if !IsTTY(os.Stdin) || !IsTTY(os.Stdout) {
-		return nil, fmt.Errorf("interactive app picker requires a TTY")
+		return nil, fmt.Errorf("交互式应用选择器需要 TTY 终端")
 	}
 	m := NewPickerModel(apps)
 	p := tea.NewProgram(m, tea.WithAltScreen())
@@ -178,7 +188,7 @@ func RunAppPicker(apps []macos.AppBundle) (*macos.AppBundle, error) {
 // RunSpaceTree launches the interactive APFS disk space explorer.
 func RunSpaceTree(ctx context.Context, rep space.Report, rootDir string, scanFn ScanDirFn) error {
 	if !IsTTY(os.Stdin) || !IsTTY(os.Stdout) {
-		return fmt.Errorf("interactive space explorer requires a TTY")
+		return fmt.Errorf("交互式空间浏览器需要 TTY 终端")
 	}
 	m := NewSpaceTreeModel(ctx, rep, rootDir, scanFn)
 	p := tea.NewProgram(m, tea.WithAltScreen())

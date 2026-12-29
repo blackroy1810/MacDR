@@ -34,6 +34,6 @@ func waitReturnToMenu(in io.Reader, out io.Writer) {
 	if f, ok := in.(*os.File); ok && !isTerminal(f) {
 		return
 	}
-	fmt.Fprint(out, "\nPress Enter to return to main menu...")
+	fmt.Fprint(out, "\n按回车返回主菜单...")
 	_, _ = bufio.NewReader(in).ReadString('\n')
 }

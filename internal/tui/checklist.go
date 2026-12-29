@@ -161,10 +161,10 @@ func (m ChecklistModel) View() string {
 		b.WriteString(subtitleStyle.Render(m.Subtitle) + "\n")
 	}
 	selCount, selBytes := m.SelectedSummary()
-	b.WriteString(fmt.Sprintf("Selected: %d item(s) • %s\n\n", selCount, types.FormatBytesDecimal(selBytes)))
+	b.WriteString(fmt.Sprintf("已选: %d 项 • %s\n\n", selCount, types.FormatBytesDecimal(selBytes)))
 
 	if len(m.Items) == 0 {
-		b.WriteString(subtitleStyle.Render("  (no items)") + "\n")
+		b.WriteString(subtitleStyle.Render("  (无项目)") + "\n")
 	} else {
 		page := m.Height
 		if page <= 0 {
@@ -183,25 +183,26 @@ func (m ChecklistModel) View() string {
 			var check string
 			switch {
 			case it.Locked:
-				check = lockedStyle.Render("[LOCKED]")
+				check = padRightWidth(lockedStyle.Render("[已锁定]"), 8)
 			case it.Selected:
-				check = selectedStyle.Render("[x]")
+				check = padRightWidth(selectedStyle.Render("[x]"), 8)
 			default:
-				check = "[ ]"
+				check = padRightWidth("[ ]", 8)
 			}
 			badge := ""
 			if it.Badge != "" {
+				disp := localizeChecklistBadge(it.Badge)
 				switch it.Badge {
 				case "PROTECTED":
-					badge = lockedStyle.Render("[" + it.Badge + "]")
-				case "DIRECT":
-					badge = warnStyle.Render("[" + it.Badge + "]")
+					badge = padRightWidth(lockedStyle.Render(disp), 14)
+				case "DIRECT", "DIRECT/SUDO":
+					badge = padRightWidth(warnStyle.Render(disp), 14)
 				default:
-					badge = selectedStyle.Render("[" + it.Badge + "]")
+					badge = padRightWidth(selectedStyle.Render(disp), 14)
 				}
 			}
 			sizeStr := types.FormatBytesDecimal(it.Bytes)
-			line := fmt.Sprintf("%s%s %-11s %10s  %s", cursor, check, badge, sizeStr, it.Label)
+			line := fmt.Sprintf("%s%s %s %10s  %s", cursor, check, badge, sizeStr, it.Label)
 			b.WriteString(line + "\n")
 			if it.Locked && it.LockReason != "" {
 				b.WriteString("              " + lockedStyle.Render("🔒 "+it.LockReason) + "\n")
@@ -210,14 +211,35 @@ func (m ChecklistModel) View() string {
 			}
 		}
 		if len(m.Items) > page {
-			b.WriteString(subtitleStyle.Render(fmt.Sprintf("\nShowing %d–%d of %d  •  PgUp/PgDn (Fn+↑/↓) or Ctrl+U/D: page", m.Offset+1, end, len(m.Items))) + "\n")
+			b.WriteString(subtitleStyle.Render(fmt.Sprintf("\n第 %d–%d 项，共 %d 项  •  PgUp/PgDn (Fn+↑/↓) 或 Ctrl+U/D: 翻页", m.Offset+1, end, len(m.Items))) + "\n")
 		}
 	}
 
 	if m.ConfirmQuit {
-		b.WriteString("\n" + warnStyle.Render("Confirm quit? [y/Enter] Yes  [n/Esc] Cancel") + "\n")
+		b.WriteString("\n" + warnStyle.Render("确认退出？ [y/回车] 退出  [n/Esc] 取消") + "\n")
 	} else {
-		b.WriteString("\n" + helpStyle.Render("↑/↓ or j/k: move • Space: toggle • a: toggle all • Enter: confirm • ←/Backspace: back • q/Esc: main menu • Ctrl+C: exit") + "\n")
+		b.WriteString("\n" + helpStyle.Render("↑/↓ 或 j/k: 移动 • 空格: 勾选 • a: 全选/取消 • 回车: 确认 • ←/Backspace: 返回上级 • q/Esc: 主菜单 • Ctrl+C: 退出") + "\n")
 	}
 	return b.String()
+}
+
+func localizeChecklistBadge(raw string) string {
+	switch raw {
+	case "TRASH":
+		return "[废纸篓]"
+	case "TRASH/SUDO":
+		return "[废纸篓/SUDO]"
+	case "DIRECT":
+		return "[直删]"
+	case "DIRECT/SUDO":
+		return "[直删/SUDO]"
+	case "BREW":
+		return "[BREW]"
+	case "BREW/SUDO":
+		return "[BREW/SUDO]"
+	case "PROTECTED":
+		return "[已保护]"
+	default:
+		return "[" + raw + "]"
+	}
 }

@@ -211,15 +211,15 @@ func (m PickerModel) View() string {
 		}
 	}
 
-	b.WriteString(titleStyle.Render("macdr uninstall — Select Application") + "\n")
-	filterLine := fmt.Sprintf("Filter: %s_   •   Sort: %s (Tab)", m.Filter, m.Sort.Label())
+	b.WriteString(titleStyle.Render("macdr uninstall — 选择要卸载的应用") + "\n")
+	filterLine := fmt.Sprintf("筛选: %s_   •   排序: %s (Tab)", m.Filter, m.Sort.Label())
 	if maxLineWidth > 0 {
 		filterLine = truncateDisplayWidth(filterLine, maxLineWidth)
 	}
 	b.WriteString(filterLine + "\n\n")
 
 	if len(m.Filtered) == 0 {
-		b.WriteString(subtitleStyle.Render("  (no matching applications)") + "\n")
+		b.WriteString(subtitleStyle.Render("  (未匹配到应用)") + "\n")
 	} else {
 		page := m.Height
 		if page <= 0 {
@@ -285,7 +285,7 @@ func (m PickerModel) View() string {
 					wrappedPath := wrapDisplayWidth(a.Path, detailWrapWidth)
 					for j, line := range wrappedPath {
 						if j == 0 {
-							b.WriteString(detailPrefixIndent + subtitleStyle.Render("Path: "+line) + "\n")
+							b.WriteString(detailPrefixIndent + subtitleStyle.Render("路径: "+line) + "\n")
 						} else {
 							b.WriteString(detailContIndent + subtitleStyle.Render(line) + "\n")
 						}
@@ -295,7 +295,7 @@ func (m PickerModel) View() string {
 					wrappedID := wrapDisplayWidth(a.BundleID, detailWrapWidth)
 					for j, line := range wrappedID {
 						if j == 0 {
-							b.WriteString(detailPrefixIndent + subtitleStyle.Render("ID:   "+line) + "\n")
+							b.WriteString(detailPrefixIndent + subtitleStyle.Render("标识: "+line) + "\n")
 						} else {
 							b.WriteString(detailContIndent + subtitleStyle.Render(line) + "\n")
 						}
@@ -304,7 +304,7 @@ func (m PickerModel) View() string {
 			}
 		}
 		if len(m.Filtered) > page {
-			showingLine := fmt.Sprintf("Showing %d–%d of %d  •  PgUp/PgDn (Fn+↑/↓) or Ctrl+U/D: page", m.Offset+1, end, len(m.Filtered))
+			showingLine := fmt.Sprintf("第 %d–%d 项，共 %d 项  •  PgUp/PgDn (Fn+↑/↓) 或 Ctrl+U/D: 翻页", m.Offset+1, end, len(m.Filtered))
 			if maxLineWidth > 0 {
 				showingLine = truncateDisplayWidth(showingLine, maxLineWidth)
 			}
@@ -313,9 +313,9 @@ func (m PickerModel) View() string {
 	}
 
 	if m.ConfirmQuit {
-		b.WriteString("\n" + warnStyle.Render("Confirm quit? [y/Enter] Yes  [n/Esc] Cancel") + "\n")
+		b.WriteString("\n" + warnStyle.Render("确认退出？ [y/回车] 退出  [n/Esc] 取消") + "\n")
 	} else {
-		helpText := "Type to filter • Backspace: erase/back • ↑/↓: move • Tab: sort • Enter: select • ←/Esc: main menu • Ctrl+C: exit"
+		helpText := "输入关键词筛选 • Backspace: 删字/返回 • ↑/↓: 移动 • Tab: 切换排序 • 回车: 选择 • ←/Esc: 主菜单 • Ctrl+C: 退出"
 		helpLines := []string{helpText}
 		if maxLineWidth > 0 {
 			helpLines = wrapDisplayWidth(helpText, maxLineWidth)
