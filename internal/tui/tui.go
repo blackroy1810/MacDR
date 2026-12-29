@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"syscall"
@@ -25,6 +26,14 @@ var (
 	barEmptyStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("238"))
 	helpStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
 )
+
+// ErrInterrupted is returned when the user presses Ctrl+C inside a sub-view
+// to request an immediate process exit instead of returning to the main menu.
+var ErrInterrupted = errors.New("interrupted")
+
+// ErrReturnToMenu is returned when the user presses q or Esc inside a nested
+// sub-view to jump straight back to the main menu.
+var ErrReturnToMenu = errors.New("return to main menu")
 
 // IsTTY reports whether f refers to a real interactive terminal (rejecting /dev/null and pipes).
 func IsTTY(f *os.File) bool {
@@ -72,6 +81,12 @@ func RunChecklist(title, subtitle string, items []ChecklistItem) ([]ChecklistIte
 		return items, false, err
 	}
 	if fm, ok := final.(ChecklistModel); ok {
+		if fm.Interrupted {
+			return items, false, ErrInterrupted
+		}
+		if fm.ReturnToMenu {
+			return items, false, ErrReturnToMenu
+		}
 		if fm.Confirmed && !fm.Canceled {
 			return fm.Items, true, nil
 		}
@@ -92,6 +107,9 @@ func RunAppPicker(apps []macos.AppBundle) (*macos.AppBundle, error) {
 		return nil, err
 	}
 	if fm, ok := final.(PickerModel); ok {
+		if fm.Interrupted {
+			return nil, ErrInterrupted
+		}
 		return fm.Selected, nil
 	}
 	return nil, nil
@@ -104,6 +122,12 @@ func RunSpaceTree(ctx context.Context, rep space.Report, rootDir string, scanFn 
 	}
 	m := NewSpaceTreeModel(ctx, rep, rootDir, scanFn)
 	p := tea.NewProgram(m, tea.WithAltScreen())
-	_, err := p.Run()
-	return err
+	final, err := p.Run()
+	if err != nil {
+		return err
+	}
+	if fm, ok := final.(SpaceTreeModel); ok && fm.Interrupted {
+		return ErrInterrupted
+	}
+	return nil
 }

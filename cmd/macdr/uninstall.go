@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 
@@ -42,13 +43,21 @@ func newUninstallCmd(gf *globalFlags) *cobra.Command {
 				Gate:   gate,
 			}
 			if orphans {
-				return runOrphansFlow(cmd.Context(), gf, opts, yes, selectPaths)
+				_, err := runOrphansFlow(cmd.Context(), gf, opts, yes, selectPaths)
+				if errors.Is(err, tui.ErrInterrupted) || errors.Is(err, tui.ErrReturnToMenu) {
+					return nil
+				}
+				return err
 			}
 			query := ""
 			if len(args) == 1 {
 				query = args[0]
 			}
-			return runUninstallFlow(cmd.Context(), gf, opts, query, yes, selectPaths)
+			_, err = runUninstallFlow(cmd.Context(), gf, opts, query, yes, selectPaths)
+			if errors.Is(err, tui.ErrInterrupted) || errors.Is(err, tui.ErrReturnToMenu) {
+				return nil
+			}
+			return err
 		},
 	}
 	cmd.Flags().BoolVar(&orphans, "orphans", false, "scan and optionally clean orphaned ~/Library app residuals")
@@ -58,21 +67,21 @@ func newUninstallCmd(gf *globalFlags) *cobra.Command {
 	return cmd
 }
 
-func runOrphansFlow(ctx context.Context, gf *globalFlags, opts uninstall.Options, yes bool, selectPaths []string) error {
+func runOrphansFlow(ctx context.Context, gf *globalFlags, opts uninstall.Options, yes bool, selectPaths []string) (bool, error) {
 	rep := uninstall.ScanOrphans(ctx, opts)
 	interactive := tui.IsTTY(os.Stdin) && tui.IsTTY(os.Stdout) && !gf.jsonOutput
 
 	if gf.dryRun {
 		if gf.jsonOutput {
-			return ui.WriteJSON(os.Stdout, types.NewEnvelope("uninstall --orphans", true, rep))
+			return true, ui.WriteJSON(os.Stdout, types.NewEnvelope("uninstall --orphans", true, rep))
 		}
 		ui.RenderOrphans(os.Stdout, rep, true)
-		return nil
+		return true, nil
 	}
 
 	if yes || len(selectPaths) > 0 {
 		if len(selectPaths) == 0 {
-			return fmt.Errorf("refusing blind bulk deletion of all orphans with --yes; preview with --dry-run first and pass explicit --select <path> (or select interactively in a TTY)")
+			return false, fmt.Errorf("refusing blind bulk deletion of all orphans with --yes; preview with --dry-run first and pass explicit --select <path> (or select interactively in a TTY)")
 		}
 		available := make(map[string]bool, len(rep.Orphans))
 		for _, o := range rep.Orphans {
@@ -82,41 +91,41 @@ func runOrphansFlow(ctx context.Context, gf *globalFlags, opts uninstall.Options
 		for _, raw := range selectPaths {
 			exp := config.ExpandPath(raw)
 			if !available[exp] {
-				return fmt.Errorf("requested --select path is not in scanned orphans: %s", exp)
+				return false, fmt.Errorf("requested --select path is not in scanned orphans: %s", exp)
 			}
 			selected[exp] = true
 		}
 		if gf.jsonOutput && !yes {
-			return fmt.Errorf("pass --yes (or --dry-run) with --json --select to execute orphan removal")
+			return false, fmt.Errorf("pass --yes (or --dry-run) with --json --select to execute orphan removal")
 		}
 		if !yes && !gf.jsonOutput {
 			ui.RenderOrphans(os.Stdout, rep, false)
 			if !promptConfirm(os.Stdin, os.Stderr, fmt.Sprintf("Proceed removing %d selected orphan path(s)?", len(selected))) {
 				fmt.Fprintln(os.Stdout, "Canceled. No files were removed.")
-				return nil
+				return false, nil
 			}
 		}
 		rep = uninstall.ExecuteOrphans(ctx, opts, rep, selected)
 		if gf.jsonOutput {
-			return ui.WriteJSON(os.Stdout, types.NewEnvelope("uninstall --orphans", false, rep))
+			return true, ui.WriteJSON(os.Stdout, types.NewEnvelope("uninstall --orphans", false, rep))
 		}
 		ui.RenderOrphans(os.Stdout, rep, false)
-		return nil
+		return true, nil
 	}
 
 	if gf.jsonOutput {
-		return ui.WriteJSON(os.Stdout, types.NewEnvelope("uninstall --orphans", false, rep))
+		return true, ui.WriteJSON(os.Stdout, types.NewEnvelope("uninstall --orphans", false, rep))
 	}
 
 	if len(rep.Orphans) == 0 {
 		ui.RenderOrphans(os.Stdout, rep, false)
-		return nil
+		return true, nil
 	}
 
 	if !interactive {
 		ui.RenderOrphans(os.Stdout, rep, false)
 		fmt.Fprintln(os.Stderr, "No changes made (non-interactive terminal). Pass explicit --select <path> or run in a TTY to select orphans.")
-		return nil
+		return true, nil
 	}
 	items := make([]tui.ChecklistItem, 0, len(rep.Orphans))
 	for _, o := range rep.Orphans {
@@ -139,11 +148,14 @@ func runOrphansFlow(ctx context.Context, gf *globalFlags, opts uninstall.Options
 		items,
 	)
 	if err != nil {
-		return err
+		if errors.Is(err, tui.ErrReturnToMenu) {
+			return false, nil
+		}
+		return false, err
 	}
 	if !confirmed {
 		fmt.Fprintln(os.Stdout, "Canceled. No files were removed.")
-		return nil
+		return false, nil
 	}
 	selected := make(map[string]bool)
 	for _, it := range updated {
@@ -153,39 +165,97 @@ func runOrphansFlow(ctx context.Context, gf *globalFlags, opts uninstall.Options
 	}
 	if len(selected) == 0 {
 		fmt.Fprintln(os.Stdout, "No items selected. Nothing removed.")
-		return nil
+		return false, nil
 	}
 	rep = uninstall.ExecuteOrphans(ctx, opts, rep, selected)
 	ui.RenderOrphans(os.Stdout, rep, false)
-	return nil
+	return true, nil
 }
 
-func runUninstallFlow(ctx context.Context, gf *globalFlags, opts uninstall.Options, query string, yes bool, selectPaths []string) error {
+func runUninstallFlow(ctx context.Context, gf *globalFlags, opts uninstall.Options, query string, yes bool, selectPaths []string) (bool, error) {
 	interactive := tui.IsTTY(os.Stdin) && tui.IsTTY(os.Stdout) && !gf.jsonOutput
 
 	if query == "" {
 		if !interactive {
-			return fmt.Errorf("missing app argument (usage: macdr uninstall <app> or run interactively in a TTY)")
+			return false, fmt.Errorf("missing app argument (usage: macdr uninstall <app> or run interactively in a TTY)")
 		}
 		apps := uninstall.ListInstalledApps(ctx, opts)
 		if len(apps) == 0 {
 			fmt.Fprintln(os.Stdout, "No installed applications discovered.")
-			return nil
+			return true, nil
 		}
-		chosen, err := tui.RunAppPicker(apps)
-		if err != nil {
-			return err
+		for {
+			chosen, err := tui.RunAppPicker(apps)
+			if err != nil {
+				return false, err
+			}
+			if chosen == nil {
+				return false, nil
+			}
+			plan, err := uninstall.PlanApp(ctx, opts, chosen.Path)
+			if err != nil {
+				return false, err
+			}
+			if gf.dryRun {
+				execRep := uninstall.ExecutePlan(ctx, opts, plan, nil)
+				ui.RenderUninstallPlan(os.Stdout, plan, opts.Purge)
+				fmt.Fprintln(os.Stdout, "  Mode: DRY-RUN (no files or services were modified)")
+				for _, m := range execRep.Mutations {
+					if m.Category == "empty_wrapper_dir" {
+						fmt.Fprintf(os.Stdout, "  Wrapper: would move empty directory to Trash: %s\n", m.Path)
+					}
+				}
+				if execRep.BrewAction != "" {
+					fmt.Fprintf(os.Stdout, "  Brew: %s\n", execRep.BrewAction)
+				}
+				for _, b := range execRep.BootoutActions {
+					fmt.Fprintf(os.Stdout, "  Launchd: %s\n", b)
+				}
+				for _, p := range execRep.PkgForgetActions {
+					fmt.Fprintf(os.Stdout, "  Pkgutil: %s\n", p)
+				}
+				return true, nil
+			}
+			items := buildUninstallChecklist(plan, opts.Purge)
+			subtitle := "Trash-first default. Protected items are strictly locked."
+			if opts.Purge {
+				subtitle = "PURGE MODE: selected items will be permanently deleted!"
+			}
+			updated, confirmed, err := tui.RunChecklist(
+				fmt.Sprintf("macdr uninstall — %s", plan.App.Name),
+				subtitle,
+				items,
+			)
+			if err != nil {
+				if errors.Is(err, tui.ErrReturnToMenu) {
+					// q or Esc jumps straight back to the main menu, skipping App Picker.
+					return false, nil
+				}
+				return false, err
+			}
+			if !confirmed {
+				// ← / Backspace / h returns one level up to App Picker.
+				continue
+			}
+			selected := make(map[string]bool)
+			for _, it := range updated {
+				if it.Selected && !it.Locked {
+					selected[it.ID] = true
+				}
+			}
+			if len(selected) == 0 {
+				fmt.Fprintln(os.Stdout, "No items selected. Nothing removed.")
+				return false, nil
+			}
+			execRep := uninstall.ExecutePlan(ctx, opts, plan, selected)
+			ui.RenderUninstallExec(os.Stdout, execRep)
+			return true, nil
 		}
-		if chosen == nil {
-			fmt.Fprintln(os.Stdout, "Canceled.")
-			return nil
-		}
-		query = chosen.Path
 	}
 
 	plan, err := uninstall.PlanApp(ctx, opts, query)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	var explicitSelected map[string]bool
@@ -202,10 +272,10 @@ func runUninstallFlow(ctx context.Context, gf *globalFlags, opts uninstall.Optio
 		for _, raw := range selectPaths {
 			exp := config.ExpandPath(raw)
 			if protected[exp] {
-				return fmt.Errorf("requested --select path is protected and cannot be removed: %s", exp)
+				return false, fmt.Errorf("requested --select path is protected and cannot be removed: %s", exp)
 			}
 			if !available[exp] {
-				return fmt.Errorf("requested --select path is not in uninstall plan artifacts: %s", exp)
+				return false, fmt.Errorf("requested --select path is not in uninstall plan artifacts: %s", exp)
 			}
 			explicitSelected[exp] = true
 		}
@@ -214,7 +284,7 @@ func runUninstallFlow(ctx context.Context, gf *globalFlags, opts uninstall.Optio
 	if gf.dryRun {
 		execRep := uninstall.ExecutePlan(ctx, opts, plan, explicitSelected)
 		if gf.jsonOutput {
-			return ui.WriteJSON(os.Stdout, types.NewEnvelope("uninstall", true, map[string]any{
+			return true, ui.WriteJSON(os.Stdout, types.NewEnvelope("uninstall", true, map[string]any{
 				"plan": plan,
 				"exec": execRep,
 			}))
@@ -235,18 +305,18 @@ func runUninstallFlow(ctx context.Context, gf *globalFlags, opts uninstall.Optio
 		for _, p := range execRep.PkgForgetActions {
 			fmt.Fprintf(os.Stdout, "  Pkgutil: %s\n", p)
 		}
-		return nil
+		return true, nil
 	}
 
 	if gf.jsonOutput {
 		if len(explicitSelected) > 0 && !yes {
-			return fmt.Errorf("pass --yes (or --dry-run) with --json --select to execute app artifact removal")
+			return false, fmt.Errorf("pass --yes (or --dry-run) with --json --select to execute app artifact removal")
 		}
 		if yes {
 			execRep := uninstall.ExecutePlan(ctx, opts, plan, explicitSelected)
-			return ui.WriteJSON(os.Stdout, types.NewEnvelope("uninstall", false, execRep))
+			return true, ui.WriteJSON(os.Stdout, types.NewEnvelope("uninstall", false, execRep))
 		}
-		return ui.WriteJSON(os.Stdout, types.NewEnvelope("uninstall", false, plan))
+		return true, ui.WriteJSON(os.Stdout, types.NewEnvelope("uninstall", false, plan))
 	}
 
 	if len(explicitSelected) > 0 {
@@ -254,18 +324,18 @@ func runUninstallFlow(ctx context.Context, gf *globalFlags, opts uninstall.Optio
 			ui.RenderUninstallPlan(os.Stdout, plan, opts.Purge)
 			if !promptConfirm(os.Stdin, os.Stderr, fmt.Sprintf("Proceed removing %d selected artifact(s) for %s?", len(explicitSelected), plan.App.Name)) {
 				fmt.Fprintln(os.Stdout, "Aborted. No files were removed.")
-				return nil
+				return false, nil
 			}
 		}
 		execRep := uninstall.ExecutePlan(ctx, opts, plan, explicitSelected)
 		ui.RenderUninstallExec(os.Stdout, execRep)
-		return nil
+		return true, nil
 	}
 
 	if yes {
 		execRep := uninstall.ExecutePlan(ctx, opts, plan, nil)
 		ui.RenderUninstallExec(os.Stdout, execRep)
-		return nil
+		return true, nil
 	}
 
 	if interactive {
@@ -280,11 +350,14 @@ func runUninstallFlow(ctx context.Context, gf *globalFlags, opts uninstall.Optio
 			items,
 		)
 		if err != nil {
-			return err
+			if errors.Is(err, tui.ErrReturnToMenu) {
+				return false, nil
+			}
+			return false, err
 		}
 		if !confirmed {
 			fmt.Fprintln(os.Stdout, "Canceled. No files were removed.")
-			return nil
+			return false, nil
 		}
 		selected := make(map[string]bool)
 		for _, it := range updated {
@@ -294,22 +367,22 @@ func runUninstallFlow(ctx context.Context, gf *globalFlags, opts uninstall.Optio
 		}
 		if len(selected) == 0 {
 			fmt.Fprintln(os.Stdout, "No items selected. Nothing removed.")
-			return nil
+			return false, nil
 		}
 		execRep := uninstall.ExecutePlan(ctx, opts, plan, selected)
 		ui.RenderUninstallExec(os.Stdout, execRep)
-		return nil
+		return true, nil
 	}
 
 	// Non-TTY live prompt fallback.
 	ui.RenderUninstallPlan(os.Stdout, plan, opts.Purge)
 	if !promptConfirm(os.Stdin, os.Stderr, fmt.Sprintf("Proceed uninstalling %s?", plan.App.Name)) {
 		fmt.Fprintln(os.Stdout, "Aborted. No files were removed.")
-		return nil
+		return false, nil
 	}
 	execRep := uninstall.ExecutePlan(ctx, opts, plan, nil)
 	ui.RenderUninstallExec(os.Stdout, execRep)
-	return nil
+	return true, nil
 }
 
 func buildUninstallChecklist(plan uninstall.Plan, purge bool) []tui.ChecklistItem {

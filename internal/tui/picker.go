@@ -21,9 +21,10 @@ type PickerModel struct {
 	Filter     string
 	Cursor     int
 	Offset     int
-	Selected   *macos.AppBundle
-	Canceled   bool
-	Height     int
+	Selected    *macos.AppBundle
+	Canceled    bool
+	Interrupted bool
+	Height      int
 	Width      int
 	TermHeight int
 }
@@ -109,11 +110,17 @@ func (m PickerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.Cursor++
 				m.ensureVisible()
 			}
+		case tea.KeyLeft:
+			m.Canceled = true
+			return m, tea.Quit
 		case tea.KeyBackspace, tea.KeyCtrlH:
 			if len(m.Filter) > 0 {
 				runes := []rune(m.Filter)
 				m.Filter = string(runes[:len(runes)-1])
 				m.applyFilter()
+			} else {
+				m.Canceled = true
+				return m, tea.Quit
 			}
 		case tea.KeyEnter:
 			if m.Cursor >= 0 && m.Cursor < len(m.Filtered) {
@@ -121,8 +128,12 @@ func (m PickerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.Selected = &sel
 			}
 			return m, tea.Quit
-		case tea.KeyEsc, tea.KeyCtrlC:
+		case tea.KeyEsc:
 			m.Canceled = true
+			return m, tea.Quit
+		case tea.KeyCtrlC:
+			m.Canceled = true
+			m.Interrupted = true
 			return m, tea.Quit
 		case tea.KeyRunes:
 			m.Filter += string(msg.Runes)
@@ -245,7 +256,7 @@ func (m PickerModel) View() string {
 		}
 	}
 
-	helpText := "Type to filter • Backspace: erase • ↑/↓ (Ctrl+N/P): move • Enter: select • Esc: cancel"
+	helpText := "Type to filter • Backspace: erase/back • ↑/↓: move • Enter: select • ←/Esc: main menu • Ctrl+C: exit"
 	helpLines := []string{helpText}
 	if maxLineWidth > 0 {
 		helpLines = wrapDisplayWidth(helpText, maxLineWidth)

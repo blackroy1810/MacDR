@@ -29,3 +29,11 @@ func promptConfirm(in io.Reader, errOut io.Writer, prompt string) bool {
 	ans := strings.ToLower(strings.TrimSpace(line))
 	return ans == "y" || ans == "yes"
 }
+
+func waitReturnToMenu(in io.Reader, out io.Writer) {
+	if f, ok := in.(*os.File); ok && !isTerminal(f) {
+		return
+	}
+	fmt.Fprint(out, "\nPress Enter to return to main menu...")
+	_, _ = bufio.NewReader(in).ReadString('\n')
+}

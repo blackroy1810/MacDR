@@ -30,18 +30,20 @@ type dirLoadedMsg struct {
 
 // SpaceTreeModel is an interactive BubbleTea APFS storage & directory drill-down browser.
 type SpaceTreeModel struct {
-	Ctx        context.Context
-	Report     space.Report
-	CurrentDir string
-	Entries    []space.PathEntry
-	Cursor     int
-	Offset     int
-	Height     int
-	Loading    bool
-	Err        string
-	Quitted    bool
-	ScanFn     ScanDirFn
-	history    []string
+	Ctx         context.Context
+	Report      space.Report
+	RootDir     string
+	CurrentDir  string
+	Entries     []space.PathEntry
+	Cursor      int
+	Offset      int
+	Height      int
+	Loading     bool
+	Err         string
+	Quitted     bool
+	Interrupted bool
+	ScanFn      ScanDirFn
+	history     []string
 }
 
 // NewSpaceTreeModel creates a space explorer initialized at rootDir with rep.TopDirs.
@@ -52,10 +54,12 @@ func NewSpaceTreeModel(ctx context.Context, rep space.Report, rootDir string, sc
 	entries := make([]space.PathEntry, len(rep.TopDirs))
 	copy(entries, rep.TopDirs)
 	sortSpaceEntries(entries)
+	cleanRoot := filepath.Clean(rootDir)
 	return SpaceTreeModel{
 		Ctx:        ctx,
 		Report:     rep,
-		CurrentDir: filepath.Clean(rootDir),
+		RootDir:    cleanRoot,
+		CurrentDir: cleanRoot,
 		Entries:    entries,
 		Height:     spacePageSize,
 		ScanFn:     scanFn,
@@ -126,6 +130,11 @@ func (m SpaceTreeModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.Loading {
 				return m, nil
 			}
+			if m.RootDir != "" && filepath.Clean(m.CurrentDir) == filepath.Clean(m.RootDir) {
+				m.history = nil
+				m.Quitted = true
+				return m, tea.Quit
+			}
 			var parent string
 			if len(m.history) > 0 {
 				parent = m.history[len(m.history)-1]
@@ -133,14 +142,19 @@ func (m SpaceTreeModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			} else {
 				p := filepath.Dir(m.CurrentDir)
 				if p == m.CurrentDir {
-					return m, nil
+					m.Quitted = true
+					return m, tea.Quit
 				}
 				parent = p
 			}
 			m.Loading = true
 			return m, m.loadDirCmd(parent)
-		case "q", "esc", "ctrl+c":
+		case "q", "esc":
 			m.Quitted = true
+			return m, tea.Quit
+		case "ctrl+c":
+			m.Quitted = true
+			m.Interrupted = true
 			return m, tea.Quit
 		}
 	}
@@ -230,7 +244,7 @@ func (m SpaceTreeModel) View() string {
 		}
 	}
 
-	b.WriteString("\n" + helpStyle.Render("↑/↓ or j/k: move • Enter/→/l: drill in • Backspace/←/h: parent • q/Esc: quit") + "\n")
+	b.WriteString("\n" + helpStyle.Render("↑/↓ or j/k: move • Enter/→/l: drill in • ←/Backspace: back • q/Esc: main menu • Ctrl+C: exit") + "\n")
 	return b.String()
 }
 

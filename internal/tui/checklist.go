@@ -30,9 +30,11 @@ type ChecklistModel struct {
 	Items     []ChecklistItem
 	Cursor    int
 	Offset    int
-	Confirmed bool
-	Canceled  bool
-	Height    int
+	Confirmed    bool
+	Canceled     bool
+	ReturnToMenu bool
+	Interrupted  bool
+	Height       int
 }
 
 // NewChecklistModel creates a checklist model with an initial scrolling viewport.
@@ -94,8 +96,16 @@ func (m ChecklistModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "enter":
 			m.Confirmed = true
 			return m, tea.Quit
-		case "q", "esc", "ctrl+c":
+		case "left", "backspace", "h":
 			m.Canceled = true
+			return m, tea.Quit
+		case "q", "esc":
+			m.Canceled = true
+			m.ReturnToMenu = true
+			return m, tea.Quit
+		case "ctrl+c":
+			m.Canceled = true
+			m.Interrupted = true
 			return m, tea.Quit
 		}
 	}
@@ -189,6 +199,6 @@ func (m ChecklistModel) View() string {
 		}
 	}
 
-	b.WriteString("\n" + helpStyle.Render("↑/↓ or j/k: move • Space: toggle • a: toggle all • Enter: confirm • q/Esc: cancel") + "\n")
+	b.WriteString("\n" + helpStyle.Render("↑/↓ or j/k: move • Space: toggle • a: toggle all • Enter: confirm • ←/Backspace: back • q/Esc: main menu • Ctrl+C: exit") + "\n")
 	return b.String()
 }
