@@ -56,12 +56,74 @@ func TestMenuNavigationAndSelection(t *testing.T) {
 		t.Fatalf("expected ActionClean, got %v", m.Choice)
 	}
 
-	// Quit path.
+	// Quit path requires confirmation.
 	mq := NewMenuModel(false)
 	nq, _ := mq.Update(key("q"))
 	mq = nq.(MenuModel)
+	if !mq.ConfirmQuit || mq.Quitted {
+		t.Fatalf("expected ConfirmQuit=true on first q")
+	}
+	nq, _ = mq.Update(key("enter"))
+	mq = nq.(MenuModel)
 	if !mq.Quitted || mq.Choice != ActionQuit {
-		t.Fatalf("expected ActionQuit on q")
+		t.Fatalf("expected ActionQuit after confirming with enter")
+	}
+}
+
+func TestMenuQuitConfirmation(t *testing.T) {
+	// Only q, esc, and ctrl+c trigger inline confirmation instead of quitting.
+	for _, k := range []string{"q", "esc", "ctrl+c"} {
+		m := NewMenuModel(false)
+		var msg tea.Msg = key(k)
+		if k == "ctrl+c" {
+			msg = tea.KeyMsg{Type: tea.KeyCtrlC}
+		}
+		nm, cmd := m.Update(msg)
+		m = nm.(MenuModel)
+		if cmd != nil || !m.ConfirmQuit || m.Quitted {
+			t.Fatalf("key %q should trigger ConfirmQuit without quitting: confirm=%v quitted=%v", k, m.ConfirmQuit, m.Quitted)
+		}
+		if !strings.Contains(m.View(), "Confirm quit?") {
+			t.Fatalf("expected confirmation prompt in view after %q:\n%s", k, m.View())
+		}
+	}
+
+	// left and backspace on the main menu must NOT trigger ConfirmQuit or quit.
+	for _, k := range []string{"left", "backspace"} {
+		m := NewMenuModel(false)
+		nm, cmd := m.Update(key(k))
+		m = nm.(MenuModel)
+		if cmd != nil || m.ConfirmQuit || m.Quitted {
+			t.Fatalf("key %q on main menu must be ignored: confirm=%v quitted=%v", k, m.ConfirmQuit, m.Quitted)
+		}
+	}
+
+	// Non-confirm keys (including n, N, esc, ctrl+c, down) cancel back to menu.
+	for _, cancelKey := range []string{"n", "N", "esc", "ctrl+c", "down"} {
+		m := NewMenuModel(false)
+		nm, _ := m.Update(key("esc"))
+		m = nm.(MenuModel)
+		var msg tea.Msg = key(cancelKey)
+		if cancelKey == "ctrl+c" {
+			msg = tea.KeyMsg{Type: tea.KeyCtrlC}
+		}
+		nm, cmd := m.Update(msg)
+		m = nm.(MenuModel)
+		if cmd != nil || m.ConfirmQuit || m.Quitted {
+			t.Fatalf("cancel key %q should dismiss ConfirmQuit: confirm=%v quitted=%v", cancelKey, m.ConfirmQuit, m.Quitted)
+		}
+	}
+
+	// Confirm keys quit cleanly.
+	for _, confirmKey := range []string{"y", "Y", "enter"} {
+		m := NewMenuModel(false)
+		nm, _ := m.Update(key("q"))
+		m = nm.(MenuModel)
+		nm, cmd := m.Update(key(confirmKey))
+		m = nm.(MenuModel)
+		if cmd == nil || !m.Quitted || m.Choice != ActionQuit {
+			t.Fatalf("confirm key %q should quit: quitted=%v choice=%v", confirmKey, m.Quitted, m.Choice)
+		}
 	}
 }
 

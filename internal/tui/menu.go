@@ -34,11 +34,12 @@ var defaultMenuEntries = []menuEntry{
 
 // MenuModel is the BubbleTea model for the root interactive command menu.
 type MenuModel struct {
-	DryRun  bool
-	Cursor  int
-	Choice  MenuAction
-	Quitted bool
-	entries []menuEntry
+	DryRun      bool
+	Cursor      int
+	Choice      MenuAction
+	Quitted     bool
+	ConfirmQuit bool
+	entries     []menuEntry
 }
 
 // NewMenuModel constructs the root menu model.
@@ -54,6 +55,17 @@ func (m MenuModel) Init() tea.Cmd { return nil }
 
 func (m MenuModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if km, ok := msg.(tea.KeyMsg); ok {
+		if m.ConfirmQuit {
+			switch km.String() {
+			case "y", "Y", "enter":
+				m.Choice = ActionQuit
+				m.Quitted = true
+				return m, tea.Quit
+			default:
+				m.ConfirmQuit = false
+				return m, nil
+			}
+		}
 		switch km.String() {
 		case "up", "k":
 			if m.Cursor > 0 {
@@ -69,9 +81,8 @@ func (m MenuModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, tea.Quit
 		case "q", "esc", "ctrl+c":
-			m.Choice = ActionQuit
-			m.Quitted = true
-			return m, tea.Quit
+			m.ConfirmQuit = true
+			return m, nil
 		}
 	}
 	return m, nil
@@ -97,6 +108,10 @@ func (m MenuModel) View() string {
 		b.WriteString("    " + subtitleStyle.Render(e.desc) + "\n")
 	}
 
-	b.WriteString("\n" + helpStyle.Render("↑/↓ or j/k: navigate • Enter: select • q/Esc: quit") + "\n")
+	if m.ConfirmQuit {
+		b.WriteString("\n" + warnStyle.Render("Confirm quit? [y/Enter] Yes  [n/Esc] Cancel") + "\n")
+	} else {
+		b.WriteString("\n" + helpStyle.Render("↑/↓ or j/k: navigate • Enter: select • q/Esc/Ctrl+C: quit") + "\n")
+	}
 	return b.String()
 }

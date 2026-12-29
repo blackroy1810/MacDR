@@ -53,10 +53,17 @@ func IsTTY(f *os.File) bool {
 
 // RunMainMenu launches the interactive main menu and returns the chosen action.
 func RunMainMenu(dryRun bool) (MenuAction, error) {
+	return RunMainMenuWithQuitConfirm(dryRun, false)
+}
+
+// RunMainMenuWithQuitConfirm launches the interactive main menu, optionally starting
+// with the inline quit confirmation prompt active (e.g. after Ctrl+C in a sub-view).
+func RunMainMenuWithQuitConfirm(dryRun, confirmQuit bool) (MenuAction, error) {
 	if !IsTTY(os.Stdin) || !IsTTY(os.Stdout) {
 		return ActionQuit, fmt.Errorf("interactive menu requires a TTY")
 	}
 	m := NewMenuModel(dryRun)
+	m.ConfirmQuit = confirmQuit
 	p := tea.NewProgram(m, tea.WithAltScreen())
 	final, err := p.Run()
 	if err != nil {
