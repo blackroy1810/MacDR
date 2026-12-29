@@ -13,7 +13,10 @@ import (
 	"macdr/internal/safety"
 )
 
-var uuidDirRe = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+var (
+	uuidDirRe        = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	reverseDNSStemRe = regexp.MustCompile(`^[a-z0-9-]+(\.[a-z0-9_-]+){2,}$`)
+)
 
 var builtinSkipExact = map[string]bool{
 	"mobilemeaccounts":                         true,
@@ -54,22 +57,27 @@ var builtinSkipExact = map[string]bool{
 	"cctclearcutlogger":                        true,
 	"phtphenotype":                             true,
 	"gippseudonymousid":                        true,
+	"databases":                                true,
+	"webpush":                                  true,
+	"websitedata":                              true,
 }
 
 type orphanScanDir struct {
-	rel       string
-	mode      safety.DeleteMode
-	stripExt  string
-	plistOnly bool
+	rel            string
+	mode           safety.DeleteMode
+	stripExt       string
+	plistOnly      bool
+	reverseDNSExts []string
 }
 
 var orphanScanDirs = []orphanScanDir{
 	{rel: "Application Support", mode: safety.ModeTrash},
 	{rel: "Caches", mode: safety.ModeTrash},
 	{rel: "Containers", mode: safety.ModeTrash},
-	{rel: "Preferences", mode: safety.ModeTrash, stripExt: ".plist", plistOnly: true},
+	{rel: "Preferences", mode: safety.ModeTrash, stripExt: ".plist", plistOnly: true, reverseDNSExts: []string{".license", ".sha256"}},
 	{rel: "Saved Application State", mode: safety.ModeTrash, stripExt: ".savedState"},
 	{rel: "HTTPStorages", mode: safety.ModeTrash, stripExt: ".binarycookies"},
+	{rel: "WebKit", mode: safety.ModeTrash},
 }
 
 type appIndex struct {
@@ -199,11 +207,31 @@ func ScanOrphans(ctx context.Context, opts Options) OrphanReport {
 			if strings.HasPrefix(rawName, ".") {
 				continue
 			}
-			if spec.plistOnly && !strings.HasSuffix(strings.ToLower(rawName), ".plist") {
-				continue
-			}
+			lowRaw := strings.ToLower(rawName)
 			token := rawName
-			if spec.stripExt != "" && strings.HasSuffix(strings.ToLower(rawName), strings.ToLower(spec.stripExt)) {
+			if spec.plistOnly {
+				switch {
+				case strings.HasSuffix(lowRaw, ".plist"):
+					token = rawName[:len(rawName)-len(".plist")]
+				default:
+					matched := false
+					if !e.IsDir() {
+						for _, ext := range spec.reverseDNSExts {
+							if strings.HasSuffix(lowRaw, strings.ToLower(ext)) {
+								stem := rawName[:len(rawName)-len(ext)]
+								if reverseDNSStemRe.MatchString(strings.ToLower(stem)) {
+									token = stem
+									matched = true
+								}
+								break
+							}
+						}
+					}
+					if !matched {
+						continue
+					}
+				}
+			} else if spec.stripExt != "" && strings.HasSuffix(lowRaw, strings.ToLower(spec.stripExt)) {
 				token = rawName[:len(rawName)-len(spec.stripExt)]
 			}
 			if idx.shouldSkip(rawName) || idx.shouldSkip(token) {
