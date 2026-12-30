@@ -51,6 +51,19 @@ func NewMenuModel(dryRun bool) MenuModel {
 	}
 }
 
+// NewMenuModelWithSelection constructs the root menu model with the cursor
+// positioned on initial if it matches a menu entry.
+func NewMenuModelWithSelection(dryRun bool, initial MenuAction) MenuModel {
+	m := NewMenuModel(dryRun)
+	for i, e := range m.entries {
+		if e.action == initial {
+			m.Cursor = i
+			break
+		}
+	}
+	return m
+}
+
 func (m MenuModel) Init() tea.Cmd { return nil }
 
 func (m MenuModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {

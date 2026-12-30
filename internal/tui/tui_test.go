@@ -910,3 +910,125 @@ func TestRunWithLoadingNonTTYPassthrough(t *testing.T) {
 		t.Fatalf("expected (0, %v), got (%d, %v)", wantErr, val, err)
 	}
 }
+
+func TestMenuModelRestoresInitialSelection(t *testing.T) {
+	m := NewMenuModelWithSelection(false, ActionUninstall)
+	if m.Cursor != 3 {
+		t.Fatalf("expected cursor=3 (ActionUninstall), got %d", m.Cursor)
+	}
+	nm, cmd := m.Update(key("enter"))
+	m = nm.(MenuModel)
+	if cmd == nil || m.Choice != ActionUninstall {
+		t.Fatalf("expected ActionUninstall on enter, got %v", m.Choice)
+	}
+
+	mq := NewMenuModelWithSelection(false, ActionQuit)
+	if mq.Cursor != 0 {
+		t.Fatalf("expected default cursor=0 for ActionQuit, got %d", mq.Cursor)
+	}
+}
+
+func TestPickerModelPreservesStateAcrossReopen(t *testing.T) {
+	apps := make([]macos.AppBundle, 25)
+	for i := 0; i < 25; i++ {
+		name := "App" + string(rune('A'+i))
+		apps[i] = macos.AppBundle{
+			Name:  name,
+			Path:  filepath.Join("/Applications", name+".app"),
+			Bytes: uint64((25 - i) * 1000),
+		}
+	}
+	m := NewPickerModel(apps)
+	// Switch sort to Name ↑, type filter "app", paginate down, and move cursor down.
+	nm, _ := m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	m = nm.(PickerModel)
+	for _, r := range []string{"a", "p", "p"} {
+		nm, _ = m.Update(key(r))
+		m = nm.(PickerModel)
+	}
+	nm, _ = m.Update(tea.KeyMsg{Type: tea.KeyPgDown})
+	m = nm.(PickerModel)
+	nm, _ = m.Update(key("down"))
+	m = nm.(PickerModel)
+	if m.Cursor == 0 || m.Offset == 0 {
+		t.Fatalf("expected non-zero cursor and offset before reopen, got cursor=%d offset=%d", m.Cursor, m.Offset)
+	}
+	wantApp := m.Filtered[m.Cursor]
+	st := m.State()
+
+	reopened := NewPickerModelWithState(apps, st)
+	if reopened.Filter != st.Filter || reopened.Sort != st.Sort || reopened.Cursor != st.Cursor || reopened.Offset != st.Offset {
+		t.Fatalf("state mismatch on reopen: got=%+v want=%+v", reopened.State(), st)
+	}
+	if reopened.Filtered[reopened.Cursor].Path != wantApp.Path {
+		t.Fatalf("selected app mismatch: got=%s want=%s", reopened.Filtered[reopened.Cursor].Path, wantApp.Path)
+	}
+
+	// Out-of-range cursor/offset clamps safely.
+	clamped := NewPickerModelWithState(apps, PickerState{Cursor: 999, Offset: 999})
+	if clamped.Cursor != len(clamped.Filtered)-1 || clamped.Offset != len(clamped.Filtered)-pickerPageSize {
+		t.Fatalf("expected clamped cursor/offset, got cursor=%d offset=%d", clamped.Cursor, clamped.Offset)
+	}
+}
+
+func TestSpaceTreePreservesCursorAndOffsetOnBack(t *testing.T) {
+	root := t.TempDir()
+	alpha := filepath.Join(root, "alpha")
+	beta := filepath.Join(root, "beta")
+	gamma := filepath.Join(root, "gamma")
+	child := filepath.Join(gamma, "sub")
+	for _, d := range []string{alpha, beta, gamma, child} {
+		_ = os.MkdirAll(d, 0o755)
+	}
+	rootEntries := []space.PathEntry{
+		{Path: alpha, Bytes: 100_000_000, Exists: true},
+		{Path: beta, Bytes: 300_000_000, Exists: true},
+		{Path: gamma, Bytes: 200_000_000, Exists: true},
+	}
+	rep := space.Report{
+		APFS:    macos.ComputeVolumeMetrics("/System/Volumes/Data", 1_000_000_000, 400_000_000, 500_000_000),
+		TopDirs: rootEntries,
+	}
+	scanFn := func(_ context.Context, dir string) ([]space.PathEntry, error) {
+		if dir == gamma {
+			return []space.PathEntry{{Path: child, Bytes: 50_000_000, Exists: true}}, nil
+		}
+		out := make([]space.PathEntry, len(rootEntries))
+		copy(out, rootEntries)
+		return out, nil
+	}
+
+	// Without toggling sort: default Size ↓ order is beta(0), gamma(1), alpha(2).
+	m := NewSpaceTreeModel(context.Background(), rep, root, scanFn)
+	nm, _ := m.Update(key("down"))
+	m = nm.(SpaceTreeModel)
+	if m.Cursor != 1 || m.Entries[m.Cursor].Path != gamma {
+		t.Fatalf("expected cursor on gamma(1), got cursor=%d path=%s", m.Cursor, m.Entries[m.Cursor].Path)
+	}
+	nm, cmd := m.Update(key("enter"))
+	m = nm.(SpaceTreeModel)
+	nm, _ = m.Update(cmd())
+	m = nm.(SpaceTreeModel)
+	nm, cmd = m.Update(key("backspace"))
+	m = nm.(SpaceTreeModel)
+	nm, _ = m.Update(cmd())
+	m = nm.(SpaceTreeModel)
+	if m.CurrentDir != root || m.Cursor != 1 || m.Entries[m.Cursor].Path != gamma {
+		t.Fatalf("expected back at root on gamma(1), got dir=%s cursor=%d path=%s", m.CurrentDir, m.Cursor, m.Entries[m.Cursor].Path)
+	}
+
+	// With sort toggle inside subdir: gamma moves to index 2 under Name ↑, yet cursor still lands on gamma.
+	nm, cmd = m.Update(key("enter"))
+	m = nm.(SpaceTreeModel)
+	nm, _ = m.Update(cmd())
+	m = nm.(SpaceTreeModel)
+	nm, _ = m.Update(key("s"))
+	m = nm.(SpaceTreeModel)
+	nm, cmd = m.Update(key("backspace"))
+	m = nm.(SpaceTreeModel)
+	nm, _ = m.Update(cmd())
+	m = nm.(SpaceTreeModel)
+	if m.CurrentDir != root || m.Cursor != 2 || m.Entries[m.Cursor].Path != gamma {
+		t.Fatalf("expected back at root on gamma(2) after sort toggle, got dir=%s cursor=%d path=%s", m.CurrentDir, m.Cursor, m.Entries[m.Cursor].Path)
+	}
+}

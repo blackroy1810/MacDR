@@ -23,9 +23,17 @@ const (
 type ScanDirFn func(ctx context.Context, dir string) ([]space.PathEntry, error)
 
 type dirLoadedMsg struct {
-	dir     string
-	entries []space.PathEntry
-	err     error
+	dir           string
+	entries       []space.PathEntry
+	restorePath   string
+	restoreOffset int
+	err           error
+}
+
+type spaceNavFrame struct {
+	dir          string
+	selectedPath string
+	offset       int
 }
 
 // SpaceTreeModel is an interactive BubbleTea APFS storage & directory drill-down browser.
@@ -45,7 +53,7 @@ type SpaceTreeModel struct {
 	Interrupted bool
 	ConfirmQuit bool
 	ScanFn      ScanDirFn
-	history     []string
+	history     []spaceNavFrame
 }
 
 // NewSpaceTreeModel creates a space explorer initialized at rootDir with rep.TopDirs.
@@ -71,7 +79,7 @@ func NewSpaceTreeModel(ctx context.Context, rep space.Report, rootDir string, sc
 
 func (m SpaceTreeModel) Init() tea.Cmd { return nil }
 
-func (m SpaceTreeModel) loadDirCmd(dir string) tea.Cmd {
+func (m SpaceTreeModel) loadDirCmd(dir, restorePath string, restoreOffset int) tea.Cmd {
 	scan := m.ScanFn
 	ctx := m.Ctx
 	return func() tea.Msg {
@@ -79,7 +87,13 @@ func (m SpaceTreeModel) loadDirCmd(dir string) tea.Cmd {
 			return dirLoadedMsg{dir: dir, err: fmt.Errorf("未配置目录扫描器")}
 		}
 		entries, err := scan(ctx, dir)
-		return dirLoadedMsg{dir: dir, entries: entries, err: err}
+		return dirLoadedMsg{
+			dir:           dir,
+			entries:       entries,
+			restorePath:   restorePath,
+			restoreOffset: restoreOffset,
+			err:           err,
+		}
 	}
 }
 
@@ -105,6 +119,17 @@ func (m SpaceTreeModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.Entries = msg.entries
 		m.Cursor = 0
 		m.Offset = 0
+		if msg.restorePath != "" {
+			want := filepath.Clean(msg.restorePath)
+			for i, e := range m.Entries {
+				if filepath.Clean(e.Path) == want {
+					m.Cursor = i
+					m.Offset = msg.restoreOffset
+					m.ensureVisible()
+					break
+				}
+			}
+		}
 	case tea.KeyMsg:
 		if m.ConfirmQuit {
 			switch msg.String() {
@@ -141,9 +166,13 @@ func (m SpaceTreeModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if err != nil || !fi.IsDir() {
 				return m, nil
 			}
-			m.history = append(m.history, m.CurrentDir)
+			m.history = append(m.history, spaceNavFrame{
+				dir:          m.CurrentDir,
+				selectedPath: target,
+				offset:       m.Offset,
+			})
 			m.Loading = true
-			return m, m.loadDirCmd(target)
+			return m, m.loadDirCmd(target, "", 0)
 		case "backspace", "left", "h":
 			if m.Loading {
 				return m, nil
@@ -153,10 +182,14 @@ func (m SpaceTreeModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.Quitted = true
 				return m, tea.Quit
 			}
-			var parent string
+			var parent, restorePath string
+			var restoreOffset int
 			if len(m.history) > 0 {
-				parent = m.history[len(m.history)-1]
+				frame := m.history[len(m.history)-1]
 				m.history = m.history[:len(m.history)-1]
+				parent = frame.dir
+				restorePath = frame.selectedPath
+				restoreOffset = frame.offset
 			} else {
 				p := filepath.Dir(m.CurrentDir)
 				if p == m.CurrentDir {
@@ -164,9 +197,10 @@ func (m SpaceTreeModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return m, tea.Quit
 				}
 				parent = p
+				restorePath = m.CurrentDir
 			}
 			m.Loading = true
-			return m, m.loadDirCmd(parent)
+			return m, m.loadDirCmd(parent, restorePath, restoreOffset)
 		case "s":
 			m.Sort = m.Sort.Toggle()
 			sortSpaceEntries(m.Entries, m.Sort)
@@ -187,6 +221,16 @@ func (m *SpaceTreeModel) ensureVisible() {
 	page := m.Height
 	if page <= 0 {
 		page = spacePageSize
+	}
+	maxOffset := len(m.Entries) - page
+	if maxOffset < 0 {
+		maxOffset = 0
+	}
+	if m.Offset > maxOffset {
+		m.Offset = maxOffset
+	}
+	if m.Offset < 0 {
+		m.Offset = 0
 	}
 	if m.Cursor < m.Offset {
 		m.Offset = m.Cursor

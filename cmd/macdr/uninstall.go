@@ -207,8 +207,10 @@ func runUninstallFlow(ctx context.Context, gf *globalFlags, opts uninstall.Optio
 			fmt.Fprintln(os.Stdout, "未发现已安装应用。")
 			return true, nil
 		}
+		var pickerState tui.PickerState
 		for {
-			chosen, err := tui.RunAppPicker(apps)
+			chosen, nextState, err := tui.RunAppPickerWithState(apps, pickerState)
+			pickerState = nextState
 			if err != nil {
 				return false, err
 			}
