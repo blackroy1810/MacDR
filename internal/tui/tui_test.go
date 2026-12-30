@@ -718,3 +718,97 @@ func TestScrollableViewsPagination(t *testing.T) {
 		t.Fatalf("checklist PgUp: got cursor=%d offset=%d, want 0,0", cm.Cursor, cm.Offset)
 	}
 }
+
+func TestConfirmModelSingleKeyAndQuitConfirm(t *testing.T) {
+	// y and Y confirm immediately.
+	for _, k := range []string{"y", "Y"} {
+		m := NewConfirmModel("继续？")
+		if v := m.View(); !strings.Contains(v, "继续？") || !strings.Contains(v, "[y] 确认") {
+			t.Fatalf("unexpected initial ConfirmModel view: %q", v)
+		}
+		nm, cmd := m.Update(key(k))
+		m = nm.(ConfirmModel)
+		if cmd == nil || !m.Confirmed || m.Canceled || m.Interrupted {
+			t.Fatalf("confirm key %q should confirm immediately: confirmed=%v canceled=%v interrupted=%v", k, m.Confirmed, m.Canceled, m.Interrupted)
+		}
+	}
+
+	// n, N, esc, left, backspace, q, enter cancel immediately without extra Enter.
+	for _, k := range []string{"n", "N", "esc", "left", "backspace", "q", "enter"} {
+		m := NewConfirmModel("继续？")
+		nm, cmd := m.Update(key(k))
+		m = nm.(ConfirmModel)
+		if cmd == nil || m.Confirmed || !m.Canceled || m.Interrupted {
+			t.Fatalf("cancel key %q should cancel immediately: confirmed=%v canceled=%v interrupted=%v", k, m.Confirmed, m.Canceled, m.Interrupted)
+		}
+	}
+
+	// ctrl+c opens in-place quit confirmation; canceling restores prompt.
+	for _, cancelKey := range []string{"n", "esc"} {
+		m := NewConfirmModel("继续？")
+		nm, cmd := m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+		m = nm.(ConfirmModel)
+		if cmd != nil || !m.ConfirmQuit || m.Confirmed || m.Canceled || m.Interrupted || !strings.Contains(m.View(), "确认退出？") {
+			t.Fatalf("ctrl+c should show in-place quit confirm: confirm=%v confirmed=%v canceled=%v interrupted=%v view=%q", m.ConfirmQuit, m.Confirmed, m.Canceled, m.Interrupted, m.View())
+		}
+		nm, cmd = m.Update(key(cancelKey))
+		m = nm.(ConfirmModel)
+		if cmd != nil || m.ConfirmQuit || m.Confirmed || m.Canceled || !strings.Contains(m.View(), "继续？") {
+			t.Fatalf("cancel key %q should restore ConfirmModel prompt: confirm=%v view=%q", cancelKey, m.ConfirmQuit, m.View())
+		}
+	}
+
+	// ctrl+c -> y or enter quits with Interrupted=true and Canceled=true.
+	for _, confirmQuitKey := range []string{"y", "enter"} {
+		m := NewConfirmModel("继续？")
+		nm, _ := m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+		m = nm.(ConfirmModel)
+		nm, cmd := m.Update(key(confirmQuitKey))
+		m = nm.(ConfirmModel)
+		if cmd == nil || !m.Interrupted || !m.Canceled || m.Confirmed {
+			t.Fatalf("ctrl+c then %q should interrupt: confirmed=%v canceled=%v interrupted=%v", confirmQuitKey, m.Confirmed, m.Canceled, m.Interrupted)
+		}
+	}
+}
+
+func TestReturnPromptModelKeysAndQuitConfirm(t *testing.T) {
+	// Navigation keys return immediately.
+	for _, k := range []string{"enter", "esc", "left", "backspace", "q", " "} {
+		m := NewReturnPromptModel()
+		if v := m.View(); !strings.Contains(v, "返回主菜单") {
+			t.Fatalf("unexpected initial ReturnPromptModel view: %q", v)
+		}
+		nm, cmd := m.Update(key(k))
+		m = nm.(ReturnPromptModel)
+		if cmd == nil || !m.Done || m.Interrupted {
+			t.Fatalf("return key %q should finish immediately: done=%v interrupted=%v", k, m.Done, m.Interrupted)
+		}
+	}
+
+	// ctrl+c opens in-place quit confirmation; canceling restores prompt.
+	for _, cancelKey := range []string{"esc", "n"} {
+		m := NewReturnPromptModel()
+		nm, cmd := m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+		m = nm.(ReturnPromptModel)
+		if cmd != nil || !m.ConfirmQuit || m.Done || m.Interrupted || !strings.Contains(m.View(), "确认退出？") {
+			t.Fatalf("ctrl+c should show in-place quit confirm: confirm=%v done=%v interrupted=%v view=%q", m.ConfirmQuit, m.Done, m.Interrupted, m.View())
+		}
+		nm, cmd = m.Update(key(cancelKey))
+		m = nm.(ReturnPromptModel)
+		if cmd != nil || m.ConfirmQuit || m.Done || !strings.Contains(m.View(), "返回主菜单") {
+			t.Fatalf("cancel key %q should restore ReturnPromptModel prompt: confirm=%v view=%q", cancelKey, m.ConfirmQuit, m.View())
+		}
+	}
+
+	// ctrl+c -> y or enter quits with Interrupted=true.
+	for _, confirmQuitKey := range []string{"y", "enter"} {
+		m := NewReturnPromptModel()
+		nm, _ := m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+		m = nm.(ReturnPromptModel)
+		nm, cmd := m.Update(key(confirmQuitKey))
+		m = nm.(ReturnPromptModel)
+		if cmd == nil || !m.Done || !m.Interrupted {
+			t.Fatalf("ctrl+c then %q should interrupt: done=%v interrupted=%v", confirmQuitKey, m.Done, m.Interrupted)
+		}
+	}
+}
