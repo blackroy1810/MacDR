@@ -15,6 +15,10 @@ func isTerminal(f *os.File) bool {
 	return tui.IsTTY(f)
 }
 
+func shouldShowLoading(gf *globalFlags) bool {
+	return !gf.jsonOutput && tui.IsTTY(os.Stdin) && tui.IsTTY(os.Stdout)
+}
+
 // promptConfirmResult reads a confirmation response. On real TTYs it uses an
 // inline single-key BubbleTea prompt supporting Esc/n/←/Backspace/q/Enter to
 // cancel immediately and Ctrl+C with in-place quit confirmation. It safely

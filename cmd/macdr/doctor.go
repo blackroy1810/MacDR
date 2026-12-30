@@ -1,12 +1,15 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 
 	"github.com/spf13/cobra"
 
 	"macdr/internal/doctor"
+	"macdr/internal/tui"
 	"macdr/internal/types"
 	"macdr/internal/ui"
 )
@@ -22,7 +25,21 @@ func newDoctorCmd(gf *globalFlags) *cobra.Command {
 				return err
 			}
 			opts := doctor.Options{Config: cfg}
-			rep := doctor.Run(cmd.Context(), opts)
+			var rep doctor.Report
+			if shouldShowLoading(gf) {
+				loaded, lerr := tui.RunWithLoading(cmd.Context(), "macdr doctor — 基线体检", "正在检查 6 项 macOS 工作站基线...", func(lctx context.Context) (doctor.Report, error) {
+					return doctor.Run(lctx, opts), nil
+				})
+				if errors.Is(lerr, tui.ErrInterrupted) || errors.Is(lerr, tui.ErrCanceled) {
+					return nil
+				}
+				if lerr != nil {
+					return lerr
+				}
+				rep = loaded
+			} else {
+				rep = doctor.Run(cmd.Context(), opts)
+			}
 			if fix {
 				var confirmFn func(doctor.CheckResult) bool
 				if !gf.dryRun {
