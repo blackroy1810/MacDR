@@ -2,10 +2,12 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -810,5 +812,101 @@ func TestReturnPromptModelKeysAndQuitConfirm(t *testing.T) {
 		if cmd == nil || !m.Done || !m.Interrupted {
 			t.Fatalf("ctrl+c then %q should interrupt: done=%v interrupted=%v", confirmQuitKey, m.Done, m.Interrupted)
 		}
+	}
+}
+
+func TestLoadingModelTickDoneCancelAndQuitConfirm(t *testing.T) {
+	m := NewLoadingModel("macdr space — 空间分析", "正在扫描...")
+	v := m.View()
+	if !strings.Contains(v, "macdr space — 空间分析") || !strings.Contains(v, "正在扫描...") || !strings.Contains(v, spinnerFrames[0]) || !strings.Contains(v, "取消并返回") {
+		t.Fatalf("unexpected initial LoadingModel view:\n%s", v)
+	}
+
+	// Tick advances frame and schedules next tick.
+	nm, cmd := m.Update(loadingTickMsg(time.Now()))
+	m = nm.(LoadingModel)
+	if m.Frame != 1 || cmd == nil {
+		t.Fatalf("expected frame=1 and non-nil tick cmd, got frame=%d cmd=%v", m.Frame, cmd != nil)
+	}
+
+	// Done sets Done and quits; subsequent tick stops ticking.
+	nm, cmd = m.Update(loadingDoneMsg{err: nil})
+	m = nm.(LoadingModel)
+	if !m.Done || cmd == nil || m.TaskErr != nil {
+		t.Fatalf("expected Done=true and quit cmd, got done=%v err=%v", m.Done, m.TaskErr)
+	}
+	nm, cmd = m.Update(loadingTickMsg(time.Now()))
+	m = nm.(LoadingModel)
+	if cmd != nil {
+		t.Fatalf("expected no further tick cmd after Done")
+	}
+
+	// Done preserves task error.
+	sampleErr := errors.New("boom")
+	me := NewLoadingModel("title", "msg")
+	nm, _ = me.Update(loadingDoneMsg{err: sampleErr})
+	me = nm.(LoadingModel)
+	if !errors.Is(me.TaskErr, sampleErr) {
+		t.Fatalf("expected TaskErr=%v, got %v", sampleErr, me.TaskErr)
+	}
+
+	// Esc, left, backspace, q cancel and invoke cancelFn without Interrupted.
+	for _, k := range []string{"esc", "left", "backspace", "q"} {
+		canceled := false
+		mc := NewLoadingModel("title", "msg")
+		mc.cancelFn = func() { canceled = true }
+		nm, cmd := mc.Update(key(k))
+		mc = nm.(LoadingModel)
+		if cmd == nil || !mc.Canceled || mc.Interrupted || !canceled {
+			t.Fatalf("key %q should cancel task: canceled=%v interrupted=%v fnCalled=%v", k, mc.Canceled, mc.Interrupted, canceled)
+		}
+	}
+
+	// ctrl+c opens in-place quit confirm without canceling task; n/esc dismisses back to spinner.
+	for _, dismissKey := range []string{"n", "esc"} {
+		canceled := false
+		mq := NewLoadingModel("title", "msg")
+		mq.cancelFn = func() { canceled = true }
+		nm, cmd := mq.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+		mq = nm.(LoadingModel)
+		if cmd != nil || !mq.ConfirmQuit || mq.Canceled || mq.Interrupted || canceled || !strings.Contains(mq.View(), "确认退出？") {
+			t.Fatalf("ctrl+c should show in-place quit confirm: confirm=%v canceled=%v interrupted=%v fnCalled=%v view=%q", mq.ConfirmQuit, mq.Canceled, mq.Interrupted, canceled, mq.View())
+		}
+		nm, cmd = mq.Update(key(dismissKey))
+		mq = nm.(LoadingModel)
+		if cmd != nil || mq.ConfirmQuit || mq.Canceled || mq.Interrupted || canceled || !strings.Contains(mq.View(), "取消并返回") {
+			t.Fatalf("dismiss key %q should restore loading view: confirm=%v view=%q", dismissKey, mq.ConfirmQuit, mq.View())
+		}
+	}
+
+	// ctrl+c -> y/enter interrupts and calls cancelFn.
+	for _, confirmKey := range []string{"y", "enter"} {
+		canceled := false
+		mq := NewLoadingModel("title", "msg")
+		mq.cancelFn = func() { canceled = true }
+		nm, _ := mq.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+		mq = nm.(LoadingModel)
+		nm, cmd := mq.Update(key(confirmKey))
+		mq = nm.(LoadingModel)
+		if cmd == nil || !mq.Interrupted || !canceled {
+			t.Fatalf("ctrl+c then %q should interrupt and cancel: interrupted=%v fnCalled=%v", confirmKey, mq.Interrupted, canceled)
+		}
+	}
+}
+
+func TestRunWithLoadingNonTTYPassthrough(t *testing.T) {
+	val, err := RunWithLoading(context.Background(), "t", "m", func(_ context.Context) (int, error) {
+		return 42, nil
+	})
+	if err != nil || val != 42 {
+		t.Fatalf("expected (42, nil), got (%d, %v)", val, err)
+	}
+
+	wantErr := errors.New("task failed")
+	val, err = RunWithLoading(context.Background(), "t", "m", func(_ context.Context) (int, error) {
+		return 0, wantErr
+	})
+	if !errors.Is(err, wantErr) || val != 0 {
+		t.Fatalf("expected (0, %v), got (%d, %v)", wantErr, val, err)
 	}
 }

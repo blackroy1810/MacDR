@@ -1,12 +1,15 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"os"
 
 	"github.com/spf13/cobra"
 
 	"macdr/internal/clean"
 	"macdr/internal/safety"
+	"macdr/internal/tui"
 	"macdr/internal/types"
 	"macdr/internal/ui"
 )
@@ -37,7 +40,7 @@ func newCleanCmd(gf *globalFlags) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			rep, err := clean.Run(cmd.Context(), clean.Options{
+			cleanOpts := clean.Options{
 				DryRun:          gf.dryRun,
 				IncludeProjects: includeProjects,
 				IncludeGoCache:  includeGo,
@@ -47,8 +50,19 @@ func newCleanCmd(gf *globalFlags) *cobra.Command {
 				Config:          cfg,
 				Gate:            gate,
 				ConfirmFn:       confirmFn,
-			})
+			}
+			var rep clean.Report
+			if shouldShowLoading(gf) && confirmFn == nil {
+				rep, err = tui.RunWithLoading(cmd.Context(), "macdr clean — 分级清理", "正在扫描包管理器、AI/桌面缓存与可回收空间...", func(lctx context.Context) (clean.Report, error) {
+					return clean.Run(lctx, cleanOpts)
+				})
+			} else {
+				rep, err = clean.Run(cmd.Context(), cleanOpts)
+			}
 			if err != nil {
+				if errors.Is(err, tui.ErrInterrupted) || errors.Is(err, tui.ErrCanceled) {
+					return nil
+				}
 				return err
 			}
 			if gf.jsonOutput {

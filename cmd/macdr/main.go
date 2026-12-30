@@ -66,7 +66,24 @@ func newRootCmd() *cobra.Command {
 				}
 				switch action {
 				case tui.ActionDoctor:
-					rep := doctor.Run(ctx, doctor.Options{Config: cfg})
+					var rep doctor.Report
+					if shouldShowLoading(gf) {
+						loaded, lerr := tui.RunWithLoading(ctx, "macdr doctor — 基线体检", "正在检查 6 项 macOS 工作站基线...", func(lctx context.Context) (doctor.Report, error) {
+							return doctor.Run(lctx, doctor.Options{Config: cfg}), nil
+						})
+						if errors.Is(lerr, tui.ErrInterrupted) {
+							return nil
+						}
+						if errors.Is(lerr, tui.ErrCanceled) {
+							continue
+						}
+						if lerr != nil {
+							return lerr
+						}
+						rep = loaded
+					} else {
+						rep = doctor.Run(ctx, doctor.Options{Config: cfg})
+					}
 					ui.RenderDoctor(os.Stdout, rep)
 					if errors.Is(waitReturnToMenu(os.Stdin, os.Stderr), tui.ErrInterrupted) {
 						return nil
@@ -76,6 +93,9 @@ func newRootCmd() *cobra.Command {
 						if errors.Is(err, tui.ErrInterrupted) {
 							return nil
 						}
+						if errors.Is(err, tui.ErrCanceled) {
+							continue
+						}
 						return err
 					}
 				case tui.ActionClean:
@@ -83,12 +103,32 @@ func newRootCmd() *cobra.Command {
 					if gerr != nil {
 						return gerr
 					}
-					preview, cerr := clean.Run(ctx, clean.Options{
-						DryRun: true,
-						Config: cfg,
-						Gate:   previewGate,
-					})
+					var (
+						preview clean.Report
+						cerr    error
+					)
+					if shouldShowLoading(gf) {
+						preview, cerr = tui.RunWithLoading(ctx, "macdr clean — 分级清理", "正在扫描包管理器、AI/桌面缓存与可回收空间...", func(lctx context.Context) (clean.Report, error) {
+							return clean.Run(lctx, clean.Options{
+								DryRun: true,
+								Config: cfg,
+								Gate:   previewGate,
+							})
+						})
+					} else {
+						preview, cerr = clean.Run(ctx, clean.Options{
+							DryRun: true,
+							Config: cfg,
+							Gate:   previewGate,
+						})
+					}
 					if cerr != nil {
+						if errors.Is(cerr, tui.ErrInterrupted) {
+							return nil
+						}
+						if errors.Is(cerr, tui.ErrCanceled) {
+							continue
+						}
 						return cerr
 					}
 					ui.RenderClean(os.Stdout, preview, true)

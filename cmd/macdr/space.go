@@ -33,7 +33,7 @@ func newSpaceCmd(gf *globalFlags) *cobra.Command {
 				scanPath = args[0]
 			}
 			err = runSpaceWorkflow(cmd.Context(), gf, cfg, scanPath, topN, useTUI)
-			if errors.Is(err, tui.ErrInterrupted) {
+			if errors.Is(err, tui.ErrInterrupted) || errors.Is(err, tui.ErrCanceled) {
 				return nil
 			}
 			return err
@@ -45,11 +45,22 @@ func newSpaceCmd(gf *globalFlags) *cobra.Command {
 }
 
 func runSpaceWorkflow(ctx context.Context, gf *globalFlags, cfg config.Config, scanPath string, topN int, useTUI bool) error {
-	rep, err := space.Analyze(ctx, space.Options{
+	opts := space.Options{
 		ScanPath: scanPath,
 		TopN:     topN,
 		Config:   cfg,
-	})
+	}
+	var (
+		rep space.Report
+		err error
+	)
+	if shouldShowLoading(gf) {
+		rep, err = tui.RunWithLoading(ctx, "macdr space — 空间分析", "正在分析 APFS 容量、SSD 健康、本地快照与目录占用...", func(lctx context.Context) (space.Report, error) {
+			return space.Analyze(lctx, opts)
+		})
+	} else {
+		rep, err = space.Analyze(ctx, opts)
+	}
 	if err != nil {
 		return err
 	}

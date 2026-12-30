@@ -9,6 +9,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"macdr/internal/config"
+	"macdr/internal/macos"
 	"macdr/internal/safety"
 	"macdr/internal/tui"
 	"macdr/internal/types"
@@ -44,7 +45,7 @@ func newUninstallCmd(gf *globalFlags) *cobra.Command {
 			}
 			if orphans {
 				_, err := runOrphansFlow(cmd.Context(), gf, opts, yes, selectPaths)
-				if errors.Is(err, tui.ErrInterrupted) || errors.Is(err, tui.ErrReturnToMenu) {
+				if errors.Is(err, tui.ErrInterrupted) || errors.Is(err, tui.ErrReturnToMenu) || errors.Is(err, tui.ErrCanceled) {
 					return nil
 				}
 				return err
@@ -54,7 +55,7 @@ func newUninstallCmd(gf *globalFlags) *cobra.Command {
 				query = args[0]
 			}
 			_, err = runUninstallFlow(cmd.Context(), gf, opts, query, yes, selectPaths)
-			if errors.Is(err, tui.ErrInterrupted) || errors.Is(err, tui.ErrReturnToMenu) {
+			if errors.Is(err, tui.ErrInterrupted) || errors.Is(err, tui.ErrReturnToMenu) || errors.Is(err, tui.ErrCanceled) {
 				return nil
 			}
 			return err
@@ -68,7 +69,21 @@ func newUninstallCmd(gf *globalFlags) *cobra.Command {
 }
 
 func runOrphansFlow(ctx context.Context, gf *globalFlags, opts uninstall.Options, yes bool, selectPaths []string) (bool, error) {
-	rep := uninstall.ScanOrphans(ctx, opts)
+	var rep uninstall.OrphanReport
+	if shouldShowLoading(gf) {
+		loaded, lerr := tui.RunWithLoading(ctx, "macdr 孤儿残留 — 残留扫描", "正在比对已安装应用并扫描 ~/Library 孤儿残留...", func(lctx context.Context) (uninstall.OrphanReport, error) {
+			return uninstall.ScanOrphans(lctx, opts), nil
+		})
+		if errors.Is(lerr, tui.ErrCanceled) {
+			return false, nil
+		}
+		if lerr != nil {
+			return false, lerr
+		}
+		rep = loaded
+	} else {
+		rep = uninstall.ScanOrphans(ctx, opts)
+	}
 	interactive := tui.IsTTY(os.Stdin) && tui.IsTTY(os.Stdout) && !gf.jsonOutput
 
 	if gf.dryRun {
@@ -179,7 +194,15 @@ func runUninstallFlow(ctx context.Context, gf *globalFlags, opts uninstall.Optio
 		if !interactive {
 			return false, fmt.Errorf("缺少应用参数（用法: macdr uninstall <应用名/路径> 或在 TTY 终端中交互选择）")
 		}
-		apps := uninstall.ListInstalledApps(ctx, opts)
+		apps, lerr := tui.RunWithLoading(ctx, "macdr uninstall — 应用卸载", "正在扫描已安装应用与体积占用...", func(lctx context.Context) ([]macos.AppBundle, error) {
+			return uninstall.ListInstalledApps(lctx, opts), nil
+		})
+		if errors.Is(lerr, tui.ErrCanceled) {
+			return false, nil
+		}
+		if lerr != nil {
+			return false, lerr
+		}
 		if len(apps) == 0 {
 			fmt.Fprintln(os.Stdout, "未发现已安装应用。")
 			return true, nil
@@ -192,7 +215,12 @@ func runUninstallFlow(ctx context.Context, gf *globalFlags, opts uninstall.Optio
 			if chosen == nil {
 				return false, nil
 			}
-			plan, err := uninstall.PlanApp(ctx, opts, chosen.Path)
+			plan, err := tui.RunWithLoading(ctx, fmt.Sprintf("macdr uninstall — %s", chosen.Name), "正在分析应用关联文件、启动项、安装包收据与共享保护...", func(lctx context.Context) (uninstall.Plan, error) {
+				return uninstall.PlanApp(lctx, opts, chosen.Path)
+			})
+			if errors.Is(err, tui.ErrCanceled) {
+				continue
+			}
 			if err != nil {
 				return false, err
 			}
@@ -253,7 +281,17 @@ func runUninstallFlow(ctx context.Context, gf *globalFlags, opts uninstall.Optio
 		}
 	}
 
-	plan, err := uninstall.PlanApp(ctx, opts, query)
+	var (
+		plan uninstall.Plan
+		err  error
+	)
+	if shouldShowLoading(gf) {
+		plan, err = tui.RunWithLoading(ctx, fmt.Sprintf("macdr uninstall — %s", query), "正在分析应用关联文件、启动项、安装包收据与共享保护...", func(lctx context.Context) (uninstall.Plan, error) {
+			return uninstall.PlanApp(lctx, opts, query)
+		})
+	} else {
+		plan, err = uninstall.PlanApp(ctx, opts, query)
+	}
 	if err != nil {
 		return false, err
 	}
