@@ -1529,3 +1529,79 @@ func TestSideBySideDetailAlignsWithCursorAndClampsAtBottom(t *testing.T) {
 		t.Fatalf("expected checklist detail clamped to bottom row 11, lastRight=%d row11=%q", lastRight, crows[11].right)
 	}
 }
+
+func TestMenuLogoBannerAndNarrowFallback(t *testing.T) {
+	// Default width (0), 80x24, and 94x26 all render the 5-row pixel logo.
+	for _, sz := range []struct {
+		width, height int
+	}{
+		{0, 0},
+		{80, 24},
+		{94, 26},
+	} {
+		m := NewMenuModel(true)
+		if sz.width > 0 {
+			nm, _ := m.Update(tea.WindowSizeMsg{Width: sz.width, Height: sz.height})
+			m = nm.(MenuModel)
+		}
+		v := m.View()
+		for _, want := range []string{"▀▄▄█", "▀▀▀▀▀▀▀▀▀▀", "macdr · macOS 工作站维护", "APFS · 基线 · 清理 · 卸载", "[仅预览]"} {
+			if !strings.Contains(v, want) {
+				t.Fatalf("%dx%d: expected %q in menu view:\n%s", sz.width, sz.height, want, v)
+			}
+		}
+		lines := strings.Split(v, "\n")
+		if len(lines) < 5 {
+			t.Fatalf("%dx%d: expected at least 5 banner lines, got %d", sz.width, sz.height, len(lines))
+		}
+		// Check graphic column alignment: rows 1, 4, 5 are 15 cells wide;
+		// rows 2 and 3 align right-hand text at column 18.
+		for _, idx := range []int{0, 3, 4} {
+			if w := lipgloss.Width(lines[idx]); w != 15 {
+				t.Fatalf("%dx%d: banner row %d width=%d, want 15: %q", sz.width, sz.height, idx+1, w, lines[idx])
+			}
+		}
+		if col := lipgloss.Width(lines[1][:strings.Index(lines[1], "macdr")]); col != 18 {
+			t.Fatalf("%dx%d: row 2 right text starts at col %d, want 18", sz.width, sz.height, col)
+		}
+		if col := lipgloss.Width(lines[2][:strings.Index(lines[2], "APFS")]); col != 18 {
+			t.Fatalf("%dx%d: row 3 right text starts at col %d, want 18", sz.width, sz.height, col)
+		}
+		if sz.width > 0 {
+			if len(lines) > sz.height {
+				t.Fatalf("%dx%d: total lines %d exceed terminal height %d", sz.width, sz.height, len(lines), sz.height)
+			}
+			for _, line := range lines {
+				if w := lipgloss.Width(line); w >= sz.width {
+					t.Fatalf("%dx%d: line width %d >= %d: %q", sz.width, sz.height, w, sz.width, line)
+				}
+			}
+		}
+	}
+
+	// Non-dry-run hides [仅预览] badge.
+	if v := NewMenuModel(false).View(); strings.Contains(v, "[仅预览]") {
+		t.Fatalf("did not expect [仅预览] badge when DryRun=false:\n%s", v)
+	}
+
+	// Narrow terminal falls back cleanly to compact 2-line header without logo.
+	mn := NewMenuModel(true)
+	nm, _ := mn.Update(tea.WindowSizeMsg{Width: 48, Height: 24})
+	mn = nm.(MenuModel)
+	vn := mn.View()
+	if strings.Contains(vn, "▀▀▀▀▀▀▀▀▀▀") || strings.Contains(vn, "▀▄▄█") {
+		t.Fatalf("narrow terminal should omit pixel logo:\n%s", vn)
+	}
+	for _, want := range []string{"macdr", "APFS", "[仅预览]"} {
+		if !strings.Contains(vn, want) {
+			t.Fatalf("narrow terminal missing %q:\n%s", want, vn)
+		}
+	}
+	nlines := strings.Split(vn, "\n")
+	if w := lipgloss.Width(nlines[0]); w >= 48 {
+		t.Fatalf("narrow header line 1 width %d >= 48: %q", w, nlines[0])
+	}
+	if w := lipgloss.Width(nlines[1]); w >= 48 {
+		t.Fatalf("narrow header line 2 width %d >= 48: %q", w, nlines[1])
+	}
+}
