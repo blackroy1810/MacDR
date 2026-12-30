@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 
 	"macdr/internal/types"
 )
@@ -36,6 +37,8 @@ type ChecklistModel struct {
 	Interrupted  bool
 	ConfirmQuit  bool
 	Height       int
+	Width        int
+	TermHeight   int
 }
 
 // NewChecklistModel creates a checklist model with an initial scrolling viewport.
@@ -55,13 +58,21 @@ func (m ChecklistModel) Init() tea.Cmd { return nil }
 func (m ChecklistModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
-		if msg.Height > 10 {
-			m.Height = msg.Height - 8
-			if m.Height < 5 {
-				m.Height = 5
+		m.Width = msg.Width
+		m.TermHeight = msg.Height
+		if msg.Width >= sideBySideMinWidth {
+			m.Height = msg.Height - 10
+			if m.Height < 4 {
+				m.Height = 4
+			}
+		} else {
+			m.Height = msg.Height - 15
+			if m.Height < 3 {
+				m.Height = 3
 			}
 		}
 		m.ensureVisible()
+		return m, tea.ClearScreen
 	case tea.KeyMsg:
 		if m.ConfirmQuit {
 			switch msg.String() {
@@ -132,6 +143,16 @@ func (m *ChecklistModel) ensureVisible() {
 	if page <= 0 {
 		page = checklistPageSize
 	}
+	maxOffset := len(m.Items) - page
+	if maxOffset < 0 {
+		maxOffset = 0
+	}
+	if m.Offset > maxOffset {
+		m.Offset = maxOffset
+	}
+	if m.Offset < 0 {
+		m.Offset = 0
+	}
 	if m.Cursor < m.Offset {
 		m.Offset = m.Cursor
 	}
@@ -156,24 +177,45 @@ func (m ChecklistModel) SelectedSummary() (count int, total uint64) {
 
 func (m ChecklistModel) View() string {
 	var b strings.Builder
+	maxLineWidth := 0
+	if m.Width > 0 {
+		maxLineWidth = m.Width - 4
+		if maxLineWidth < 40 {
+			maxLineWidth = m.Width - 1
+		}
+		if maxLineWidth < 20 {
+			maxLineWidth = 20
+		}
+	}
+
 	b.WriteString(titleStyle.Render(m.Title) + "\n")
 	if m.Subtitle != "" {
-		b.WriteString(subtitleStyle.Render(m.Subtitle) + "\n")
+		sub := m.Subtitle
+		if maxLineWidth > 0 {
+			sub = truncateDisplayWidth(sub, maxLineWidth)
+		}
+		b.WriteString(subtitleStyle.Render(sub) + "\n")
 	}
 	selCount, selBytes := m.SelectedSummary()
 	b.WriteString(fmt.Sprintf("已选: %d 项 • %s\n\n", selCount, types.FormatBytesDecimal(selBytes)))
 
+	sideBySide := m.Width >= sideBySideMinWidth
+	listW, detailW := computePaneWidths(maxLineWidth, sideBySide)
+
+	var listLines []string
+	var detailLines []string
+	page := m.Height
+	if page <= 0 {
+		page = checklistPageSize
+	}
+	end := m.Offset + page
+	if end > len(m.Items) {
+		end = len(m.Items)
+	}
+
 	if len(m.Items) == 0 {
-		b.WriteString(subtitleStyle.Render("  (无项目)") + "\n")
+		listLines = append(listLines, subtitleStyle.Render("  (无项目)"))
 	} else {
-		page := m.Height
-		if page <= 0 {
-			page = checklistPageSize
-		}
-		end := m.Offset + page
-		if end > len(m.Items) {
-			end = len(m.Items)
-		}
 		for i := m.Offset; i < end; i++ {
 			it := m.Items[i]
 			cursor := "  "
@@ -201,26 +243,110 @@ func (m ChecklistModel) View() string {
 					badge = padRightWidth(selectedStyle.Render(disp), 14)
 				}
 			}
-			sizeStr := types.FormatBytesDecimal(it.Bytes)
-			line := fmt.Sprintf("%s%s %s %10s  %s", cursor, check, badge, sizeStr, it.Label)
-			b.WriteString(line + "\n")
+			sizeStr := fmt.Sprintf("%10s  ", types.FormatBytesDecimal(it.Bytes))
+			prefix := cursor + check + " " + badge + " " + sizeStr
+			labelText := it.Label
+			lockSuffix := ""
 			if it.Locked && it.LockReason != "" {
-				b.WriteString("              " + lockedStyle.Render("🔒 "+it.LockReason) + "\n")
-			} else if it.Detail != "" && i == m.Cursor {
-				b.WriteString("              " + subtitleStyle.Render(it.Detail) + "\n")
+				lockSuffix = "  🔒 " + it.LockReason
 			}
+			if listW > 0 {
+				prefixW := lipgloss.Width(prefix)
+				rem := listW - prefixW
+				if rem < 4 {
+					rem = 4
+				}
+				if lipgloss.Width(labelText) > rem {
+					labelText = truncateDisplayWidth(labelText, rem)
+					lockSuffix = ""
+				} else if lockSuffix != "" && lipgloss.Width(labelText)+lipgloss.Width(lockSuffix) > rem {
+					remLock := rem - lipgloss.Width(labelText)
+					if remLock > 6 {
+						lockSuffix = truncateDisplayWidth(lockSuffix, remLock)
+					} else {
+						lockSuffix = ""
+					}
+				}
+			}
+			row := prefix + labelText
+			if lockSuffix != "" {
+				row += lockedStyle.Render(lockSuffix)
+			}
+			listLines = append(listLines, row)
+		}
+
+		if m.Cursor >= 0 && m.Cursor < len(m.Items) {
+			cur := m.Items[m.Cursor]
+			fields := []detailField{
+				{Label: "路径: ", Value: cur.Label, Style: subtitleStyle},
+			}
+			if cur.Locked && cur.LockReason != "" {
+				fields = append(fields, detailField{Label: "锁定: ", Value: "🔒 " + cur.LockReason, Style: lockedStyle})
+			} else if cur.Detail != "" {
+				fields = append(fields, detailField{Label: "说明: ", Value: cur.Detail, Style: subtitleStyle})
+			}
+			detailLines = renderDetailFields(fields, detailW)
+		}
+	}
+
+	if sideBySide {
+		rightLines := detailLines
+		if len(rightLines) == 0 {
+			rightLines = []string{subtitleStyle.Render("  (无项目)")}
+		}
+		cursorRow := m.Cursor - m.Offset
+		if cursorRow < 0 {
+			cursorRow = 0
+		}
+		for _, row := range joinSideBySide(listLines, rightLines, listW, cursorRow) {
+			b.WriteString(row + "\n")
 		}
 		if len(m.Items) > page {
-			b.WriteString(subtitleStyle.Render(fmt.Sprintf("\n第 %d–%d 项，共 %d 项  •  PgUp/PgDn (Fn+↑/↓) 或 Ctrl+U/D: 翻页", m.Offset+1, end, len(m.Items))) + "\n")
+			showingLine := fmt.Sprintf("第 %d–%d 项，共 %d 项  •  PgUp/PgDn (Fn+↑/↓) 或 Ctrl+U/D: 翻页", m.Offset+1, end, len(m.Items))
+			if maxLineWidth > 0 {
+				showingLine = truncateDisplayWidth(showingLine, maxLineWidth)
+			}
+			b.WriteString("\n" + subtitleStyle.Render(showingLine) + "\n")
+		}
+	} else {
+		for _, row := range listLines {
+			b.WriteString(row + "\n")
+		}
+		if len(m.Items) > page {
+			showingLine := fmt.Sprintf("第 %d–%d 项，共 %d 项  •  PgUp/PgDn (Fn+↑/↓) 或 Ctrl+U/D: 翻页", m.Offset+1, end, len(m.Items))
+			if maxLineWidth > 0 {
+				showingLine = truncateDisplayWidth(showingLine, maxLineWidth)
+			}
+			b.WriteString("\n" + subtitleStyle.Render(showingLine) + "\n")
+		}
+		if len(detailLines) > 0 {
+			b.WriteString("\n" + renderBottomDetailSection("当前项详情", detailLines, maxLineWidth))
 		}
 	}
 
 	if m.ConfirmQuit {
 		b.WriteString("\n" + warnStyle.Render("确认退出？ [y/回车] 退出  [n/Esc] 取消") + "\n")
 	} else {
-		b.WriteString("\n" + helpStyle.Render("↑/↓ 或 j/k: 移动 • 空格: 勾选 • a: 全选/取消 • 回车: 确认 • ←/Backspace: 返回上级 • q/Esc: 主菜单 • Ctrl+C: 退出") + "\n")
+		helpText := "↑/↓ 或 j/k: 移动 • 空格: 勾选 • a: 全选/取消 • 回车: 确认 • ←/Backspace: 返回上级 • q/Esc: 主菜单 • Ctrl+C: 退出"
+		helpLines := []string{helpText}
+		if maxLineWidth > 0 {
+			helpLines = wrapDisplayWidth(helpText, maxLineWidth)
+		}
+		b.WriteString("\n")
+		for _, hl := range helpLines {
+			b.WriteString(helpStyle.Render(hl) + "\n")
+		}
 	}
-	return b.String()
+
+	out := b.String()
+	if m.TermHeight > 0 {
+		nl := strings.Count(out, "\n")
+		maxNewlines := m.TermHeight - 1
+		if nl < maxNewlines {
+			out += strings.Repeat("\n", maxNewlines-nl)
+		}
+	}
+	return out
 }
 
 func localizeChecklistBadge(raw string) string {

@@ -168,13 +168,16 @@ func (m PickerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.Width = msg.Width
 		m.TermHeight = msg.Height
-		if msg.Height > 14 {
-			m.Height = msg.Height - 12
-		} else if msg.Height > 6 {
-			m.Height = msg.Height - 5
-		}
-		if m.Height < 3 {
-			m.Height = 3
+		if msg.Width >= sideBySideMinWidth {
+			m.Height = msg.Height - 9
+			if m.Height < 4 {
+				m.Height = 4
+			}
+		} else {
+			m.Height = msg.Height - 14
+			if m.Height < 3 {
+				m.Height = 3
+			}
 		}
 		m.ensureVisible()
 		return m, tea.ClearScreen
@@ -270,27 +273,26 @@ func (m PickerModel) View() string {
 	}
 	b.WriteString(filterLine + "\n\n")
 
+	sideBySide := m.Width >= sideBySideMinWidth
+	listW, detailW := computePaneWidths(maxLineWidth, sideBySide)
+
+	var listLines []string
+	var detailLines []string
+	page := m.Height
+	if page <= 0 {
+		page = pickerPageSize
+	}
+	end := m.Offset + page
+	if end > len(m.Filtered) {
+		end = len(m.Filtered)
+	}
+
 	if len(m.Filtered) == 0 {
-		b.WriteString(subtitleStyle.Render("  (未匹配到应用)") + "\n")
+		listLines = append(listLines, subtitleStyle.Render("  (未匹配到应用)"))
 	} else {
-		page := m.Height
-		if page <= 0 {
-			page = pickerPageSize
-		}
-		end := m.Offset + page
-		if end > len(m.Filtered) {
-			end = len(m.Filtered)
-		}
 		nameCount := make(map[string]int, len(m.All))
 		for _, a := range m.All {
 			nameCount[strings.ToLower(a.Name)]++
-		}
-		detailWrapWidth := 80
-		if maxLineWidth > 0 {
-			detailWrapWidth = maxLineWidth - 20
-			if detailWrapWidth < 20 {
-				detailWrapWidth = 20
-			}
 		}
 		for i := m.Offset; i < end; i++ {
 			a := m.Filtered[i]
@@ -308,18 +310,22 @@ func (m PickerModel) View() string {
 			if nameCount[strings.ToLower(a.Name)] > 1 {
 				locHint = " (" + pickerLocationHint(a.Path) + ")"
 			}
-			if maxLineWidth > 0 {
-				sizePart := fmt.Sprintf("%10s  ", types.FormatBytesDecimal(a.Bytes))
+			sizePart := fmt.Sprintf("%10s  ", types.FormatBytesDecimal(a.Bytes))
+			if listW > 0 {
 				baseW := 2 + lipgloss.Width(sizePart) + lipgloss.Width(a.Name) + lipgloss.Width(ver)
-				if baseW+lipgloss.Width(locHint) > maxLineWidth {
-					rem := maxLineWidth - baseW
+				if baseW+lipgloss.Width(locHint) > listW {
+					rem := listW - baseW
 					if rem > 4 {
 						locHint = truncateDisplayWidth(locHint, rem)
 					} else {
 						locHint = ""
-						if baseW > maxLineWidth {
+						if baseW > listW {
 							ver = ""
-							namePlain := truncateDisplayWidth(a.Name, maxLineWidth-2-lipgloss.Width(sizePart))
+							nameLimit := listW - 2 - lipgloss.Width(sizePart)
+							if nameLimit < 4 {
+								nameLimit = 4
+							}
+							namePlain := truncateDisplayWidth(a.Name, nameLimit)
 							if i == m.Cursor {
 								name = cursorStyle.Render(namePlain)
 							} else {
@@ -329,31 +335,39 @@ func (m PickerModel) View() string {
 					}
 				}
 			}
-			b.WriteString(fmt.Sprintf("%s%10s  %s%s%s\n", cursor, types.FormatBytesDecimal(a.Bytes), name, subtitleStyle.Render(ver), subtitleStyle.Render(locHint)))
-			if i == m.Cursor {
-				const detailPrefixIndent = "              "
-				const detailContIndent = "                    "
-				if a.Path != "" {
-					wrappedPath := wrapDisplayWidth(a.Path, detailWrapWidth)
-					for j, line := range wrappedPath {
-						if j == 0 {
-							b.WriteString(detailPrefixIndent + subtitleStyle.Render("路径: "+line) + "\n")
-						} else {
-							b.WriteString(detailContIndent + subtitleStyle.Render(line) + "\n")
-						}
-					}
+			row := fmt.Sprintf("%s%s%s%s%s", cursor, sizePart, name, subtitleStyle.Render(ver), subtitleStyle.Render(locHint))
+			listLines = append(listLines, row)
+		}
+
+		if m.Cursor >= 0 && m.Cursor < len(m.Filtered) {
+			cur := m.Filtered[m.Cursor]
+			var fields []detailField
+			if sideBySide {
+				nameVal := cur.Name
+				if cur.Version != "" {
+					nameVal += " v" + cur.Version
 				}
-				if a.BundleID != "" {
-					wrappedID := wrapDisplayWidth(a.BundleID, detailWrapWidth)
-					for j, line := range wrappedID {
-						if j == 0 {
-							b.WriteString(detailPrefixIndent + subtitleStyle.Render("标识: "+line) + "\n")
-						} else {
-							b.WriteString(detailContIndent + subtitleStyle.Render(line) + "\n")
-						}
-					}
-				}
+				fields = append(fields, detailField{Label: "名称: ", Value: nameVal, Style: cursorStyle})
 			}
+			fields = append(fields,
+				detailField{Label: "路径: ", Value: cur.Path, Style: subtitleStyle},
+				detailField{Label: "标识: ", Value: cur.BundleID, Style: subtitleStyle},
+			)
+			detailLines = renderDetailFields(fields, detailW)
+		}
+	}
+
+	if sideBySide {
+		rightLines := detailLines
+		if len(rightLines) == 0 {
+			rightLines = []string{subtitleStyle.Render("  (无匹配项)")}
+		}
+		cursorRow := m.Cursor - m.Offset
+		if cursorRow < 0 {
+			cursorRow = 0
+		}
+		for _, row := range joinSideBySide(listLines, rightLines, listW, cursorRow) {
+			b.WriteString(row + "\n")
 		}
 		if len(m.Filtered) > page {
 			showingLine := fmt.Sprintf("第 %d–%d 项，共 %d 项  •  PgUp/PgDn (Fn+↑/↓) 或 Ctrl+U/D: 翻页", m.Offset+1, end, len(m.Filtered))
@@ -361,6 +375,20 @@ func (m PickerModel) View() string {
 				showingLine = truncateDisplayWidth(showingLine, maxLineWidth)
 			}
 			b.WriteString("\n" + subtitleStyle.Render(showingLine) + "\n")
+		}
+	} else {
+		for _, row := range listLines {
+			b.WriteString(row + "\n")
+		}
+		if len(m.Filtered) > page {
+			showingLine := fmt.Sprintf("第 %d–%d 项，共 %d 项  •  PgUp/PgDn (Fn+↑/↓) 或 Ctrl+U/D: 翻页", m.Offset+1, end, len(m.Filtered))
+			if maxLineWidth > 0 {
+				showingLine = truncateDisplayWidth(showingLine, maxLineWidth)
+			}
+			b.WriteString("\n" + subtitleStyle.Render(showingLine) + "\n")
+		}
+		if len(detailLines) > 0 {
+			b.WriteString("\n" + renderBottomDetailSection("当前应用详情", detailLines, maxLineWidth))
 		}
 	}
 
