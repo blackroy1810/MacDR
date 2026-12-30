@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -86,8 +87,9 @@ func newRootCmd() *cobra.Command {
 					} else {
 						rep = doctor.Run(ctx, doctor.Options{Config: cfg})
 					}
-					ui.RenderDoctor(os.Stdout, rep)
-					if errors.Is(waitReturnToMenu(os.Stdin, os.Stderr), tui.ErrInterrupted) {
+					var buf bytes.Buffer
+					ui.RenderDoctor(&buf, rep)
+					if errors.Is(tui.RunReportViewer("macdr doctor — 基线体检", buf.String()), tui.ErrInterrupted) {
 						return nil
 					}
 				case tui.ActionSpace:
@@ -133,16 +135,20 @@ func newRootCmd() *cobra.Command {
 						}
 						return cerr
 					}
-					ui.RenderClean(os.Stdout, preview, true)
+					var previewBuf bytes.Buffer
+					ui.RenderClean(&previewBuf, preview, true)
 					if gf.dryRun {
-						if errors.Is(waitReturnToMenu(os.Stdin, os.Stderr), tui.ErrInterrupted) {
+						if errors.Is(tui.RunReportViewer("macdr clean — 分级清理预览", previewBuf.String()), tui.ErrInterrupted) {
 							return nil
 						}
 						continue
 					}
-					confirmed, interrupted := promptConfirmResult(os.Stdin, os.Stderr, "是否继续执行实时清理（第一层与第二层）？")
-					if interrupted {
+					confirmed, rerr := tui.RunReportConfirm("macdr clean — 分级清理预览", previewBuf.String(), "是否继续执行实时清理（第一层与第二层）？")
+					if errors.Is(rerr, tui.ErrInterrupted) {
 						return nil
+					}
+					if rerr != nil {
+						return rerr
 					}
 					if !confirmed {
 						continue
@@ -171,8 +177,9 @@ func newRootCmd() *cobra.Command {
 					if cleanInterrupted {
 						return nil
 					}
-					ui.RenderClean(os.Stdout, live, false)
-					if errors.Is(waitReturnToMenu(os.Stdin, os.Stderr), tui.ErrInterrupted) {
+					var liveBuf bytes.Buffer
+					ui.RenderClean(&liveBuf, live, false)
+					if errors.Is(tui.RunReportViewer("macdr clean — 清理结果", liveBuf.String()), tui.ErrInterrupted) {
 						return nil
 					}
 				case tui.ActionUninstall:
@@ -180,42 +187,32 @@ func newRootCmd() *cobra.Command {
 					if gerr != nil {
 						return gerr
 					}
-					acted, uerr := runUninstallFlow(ctx, gf, uninstall.Options{
+					_, uerr := runUninstallFlow(ctx, gf, uninstall.Options{
 						DryRun: gf.dryRun,
 						Config: cfg,
 						Gate:   gate,
-					}, "", false, nil)
+					}, "", false, nil, true)
 					if uerr != nil {
 						if errors.Is(uerr, tui.ErrInterrupted) {
 							return nil
 						}
 						return uerr
 					}
-					if acted {
-						if errors.Is(waitReturnToMenu(os.Stdin, os.Stderr), tui.ErrInterrupted) {
-							return nil
-						}
-					}
 				case tui.ActionOrphans:
 					gate, gerr := safety.NewGate(gf.dryRun)
 					if gerr != nil {
 						return gerr
 					}
-					acted, oerr := runOrphansFlow(ctx, gf, uninstall.Options{
+					_, oerr := runOrphansFlow(ctx, gf, uninstall.Options{
 						DryRun: gf.dryRun,
 						Config: cfg,
 						Gate:   gate,
-					}, false, nil)
+					}, false, nil, true)
 					if oerr != nil {
 						if errors.Is(oerr, tui.ErrInterrupted) {
 							return nil
 						}
 						return oerr
-					}
-					if acted {
-						if errors.Is(waitReturnToMenu(os.Stdin, os.Stderr), tui.ErrInterrupted) {
-							return nil
-						}
 					}
 				default:
 					return nil

@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1168,5 +1169,119 @@ func TestPasswordModelMaskRetryCancelAndQuitConfirm(t *testing.T) {
 	ok, err := RunPasswordPrompt("t", items, nil)
 	if ok || err == nil {
 		t.Fatalf("expected non-TTY RunPasswordPrompt to fail closed, got ok=%v err=%v", ok, err)
+	}
+}
+
+func TestReportModelScrollReturnConfirmAndQuitConfirm(t *testing.T) {
+	lines := make([]string, 40)
+	for i := range lines {
+		lines[i] = fmt.Sprintf("Line %02d: sample report content", i+1)
+	}
+	content := strings.Join(lines, "\n")
+
+	m := NewReportModel("报告标题", content, "")
+	m.Height = 10
+	v := m.View()
+	if !strings.Contains(v, "报告标题") || !strings.Contains(v, "Line 01:") || !strings.Contains(v, "第 1–10 行，共 40 行") {
+		t.Fatalf("unexpected initial ReportModel view:\n%s", v)
+	}
+
+	nm, _ := m.Update(key("down"))
+	m = nm.(ReportModel)
+	nm, _ = m.Update(key("j"))
+	m = nm.(ReportModel)
+	if m.Offset != 2 {
+		t.Fatalf("expected offset=2 after down/j, got %d", m.Offset)
+	}
+	nm, _ = m.Update(tea.KeyMsg{Type: tea.KeyPgDown})
+	m = nm.(ReportModel)
+	if m.Offset != 12 {
+		t.Fatalf("expected offset=12 after PgDn, got %d", m.Offset)
+	}
+	nm, _ = m.Update(key("G"))
+	m = nm.(ReportModel)
+	if m.Offset != 30 {
+		t.Fatalf("expected offset=30 at end, got %d", m.Offset)
+	}
+	nm, _ = m.Update(key("up"))
+	m = nm.(ReportModel)
+	nm, _ = m.Update(key("k"))
+	m = nm.(ReportModel)
+	if m.Offset != 28 {
+		t.Fatalf("expected offset=28 after up/k, got %d", m.Offset)
+	}
+	nm, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlU})
+	m = nm.(ReportModel)
+	if m.Offset != 18 {
+		t.Fatalf("expected offset=18 after Ctrl+U, got %d", m.Offset)
+	}
+	nm, _ = m.Update(key("g"))
+	m = nm.(ReportModel)
+	if m.Offset != 0 {
+		t.Fatalf("expected offset=0 at home, got %d", m.Offset)
+	}
+
+	// WindowSizeMsg clears screen and wraps long lines within width.
+	mw := NewReportModel("Wrap", strings.Repeat("abcdefghij", 10), "")
+	nm, cmd := mw.Update(tea.WindowSizeMsg{Width: 40, Height: 20})
+	if cmd == nil {
+		t.Fatalf("expected ClearScreen cmd on WindowSizeMsg")
+	}
+	mw = nm.(ReportModel)
+	for _, line := range strings.Split(mw.View(), "\n") {
+		if w := lipgloss.Width(line); w > 40 && !strings.Contains(line, "滚动") {
+			t.Fatalf("report body line exceeds width 40: width=%d line=%q", w, line)
+		}
+	}
+
+	// Return-only mode keys.
+	for _, k := range []string{"enter", "esc", "left", "backspace", "q", " "} {
+		mr := NewReportModel("t", "body", "")
+		nm, cmd := mr.Update(key(k))
+		mr = nm.(ReportModel)
+		if cmd == nil || !mr.Done || mr.Interrupted {
+			t.Fatalf("return key %q failed: done=%v interrupted=%v", k, mr.Done, mr.Interrupted)
+		}
+	}
+
+	// Confirm mode keys.
+	for _, k := range []string{"y", "Y"} {
+		mc := NewReportModel("t", "body", "是否执行？")
+		nm, cmd := mc.Update(key(k))
+		mc = nm.(ReportModel)
+		if cmd == nil || !mc.Confirmed || mc.Canceled || mc.Interrupted {
+			t.Fatalf("confirm key %q failed: confirmed=%v canceled=%v interrupted=%v", k, mc.Confirmed, mc.Canceled, mc.Interrupted)
+		}
+	}
+	for _, k := range []string{"n", "N", "esc", "left", "backspace", "q", "enter"} {
+		mc := NewReportModel("t", "body", "是否执行？")
+		nm, cmd := mc.Update(key(k))
+		mc = nm.(ReportModel)
+		if cmd == nil || mc.Confirmed || !mc.Canceled || mc.Interrupted {
+			t.Fatalf("cancel key %q failed: confirmed=%v canceled=%v interrupted=%v", k, mc.Confirmed, mc.Canceled, mc.Interrupted)
+		}
+	}
+
+	// Ctrl+C confirms quit in-place while preserving Offset on cancel.
+	mq := NewReportModel("t", content, "是否执行？")
+	mq.Height = 10
+	nm, _ = mq.Update(tea.KeyMsg{Type: tea.KeyCtrlD})
+	mq = nm.(ReportModel)
+	nm, cmd = mq.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	mq = nm.(ReportModel)
+	if cmd != nil || !mq.ConfirmQuit || !strings.Contains(mq.View(), "确认退出？") {
+		t.Fatalf("ctrl+c should show in-place quit confirm")
+	}
+	nm, cmd = mq.Update(key("esc"))
+	mq = nm.(ReportModel)
+	if cmd != nil || mq.ConfirmQuit || mq.Done || mq.Offset != 10 {
+		t.Fatalf("dismissing quit confirm should preserve offset=10: offset=%d done=%v", mq.Offset, mq.Done)
+	}
+	nm, _ = mq.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	mq = nm.(ReportModel)
+	nm, cmd = mq.Update(key("enter"))
+	mq = nm.(ReportModel)
+	if cmd == nil || !mq.Interrupted || !mq.Done {
+		t.Fatalf("ctrl+c then enter should interrupt")
 	}
 }
