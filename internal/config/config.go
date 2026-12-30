@@ -98,7 +98,7 @@ func BuiltinProtectedOrphanNames() []string {
 	return []string{
 		"AddressBook", "Animoji", "AppStore", "Apple", "Audio", "Avatar",
 		"Biome", "CallHistoryDB", "CallHistoryTransactions", "Caches",
-		"CloudDocs", "ConfigurationProfiles", "ContactStore", "ControlCenter",
+		"CloudDocs", "ConfigurationProfiles", "ContactStore", "ContextStoreAgent", "ControlCenter",
 		"CoreData", "CoreParsec", "CrashReporter", "DifferentialPrivacy",
 		"DiskImages", "Dock", "FaceTime", "FileProvider", "Finance",
 		"FrontBoard", "GeoServices", "Google", "Homebrew", "IdentityServices",
@@ -108,8 +108,8 @@ func BuiltinProtectedOrphanNames() []string {
 		"PassKit", "PrivateCloudCompute", "QuickLook", "ScreenTime",
 		"Spotlight", "SyncServices", "System Preferences", "Translation",
 		"Trial", "Ubiquity", "UserActivity", "Wallpapers", "WindowServer",
-		"antigravity", "claude", "codex", "conda", "cursor", "go-build",
-		"macdr", "mole", "ms-playwright", "node-gyp", "npm", "obsidian",
+		"antigravity", "claude", "codex", "conda", "cursor", "go", "go-build",
+		"iCloud", "macdr", "mole", "ms-playwright", "node-gyp", "npm", "obsidian",
 		"pip", "pnpm", "pypoetry", "typescript", "uv", "yarn",
 	}
 }

@@ -640,11 +640,12 @@ func TestScanAndExecuteOrphans(t *testing.T) {
 	}
 
 	opts := Options{
-		HomeDir:       home,
-		AppDirs:       []string{appDir},
-		SystemAppDirs: []string{sysAppDir},
-		Config:        config.DefaultConfig(),
-		Runner:        runner,
+		HomeDir:          home,
+		AppDirs:          []string{appDir},
+		SystemAppDirs:    []string{sysAppDir},
+		SystemLibraryDir: filepath.Join(tmp, "SysLib"),
+		Config:           config.DefaultConfig(),
+		Runner:           runner,
 		Gate: &safety.Gate{
 			HomeDir:  home,
 			TrashDir: filepath.Join(home, ".Trash"),
@@ -865,11 +866,12 @@ func TestNestedSubfolderAppNotFlaggedAsOrphan(t *testing.T) {
 	}
 
 	rep := ScanOrphans(context.Background(), Options{
-		HomeDir:       home,
-		AppDirs:       []string{appDir},
-		SystemAppDirs: []string{filepath.Join(tmp, "SysApps")},
-		Config:        config.DefaultConfig(),
-		Runner:        runner,
+		HomeDir:          home,
+		AppDirs:          []string{appDir},
+		SystemAppDirs:    []string{filepath.Join(tmp, "SysApps")},
+		SystemLibraryDir: filepath.Join(tmp, "SysLib"),
+		Config:           config.DefaultConfig(),
+		Runner:           runner,
 	})
 	if rep.ScannedApps != 1 {
 		t.Fatalf("expected nested IDLE.app to be scanned, got ScannedApps=%d", rep.ScannedApps)
@@ -1209,11 +1211,12 @@ func TestScanOrphansWebKitAndPrefCompanions(t *testing.T) {
 	}
 
 	rep := ScanOrphans(context.Background(), Options{
-		HomeDir:       home,
-		AppDirs:       []string{appDir},
-		SystemAppDirs: []string{sysAppDir},
-		Config:        config.DefaultConfig(),
-		Runner:        runner,
+		HomeDir:          home,
+		AppDirs:          []string{appDir},
+		SystemAppDirs:    []string{sysAppDir},
+		SystemLibraryDir: filepath.Join(tmp, "SysLib"),
+		Config:           config.DefaultConfig(),
+		Runner:           runner,
 	})
 
 	want := map[string]bool{
@@ -1267,6 +1270,98 @@ func TestListInstalledAppsSortedBySizeDesc(t *testing.T) {
 	for i, w := range want {
 		if apps[i].Name != w {
 			t.Fatalf("index %d: got %q (%d B), want %q (all=%+v)", i, apps[i].Name, apps[i].Bytes, w, apps)
+		}
+	}
+}
+
+func TestScanOrphansInputMethodsBaselineAndVendorPrefix(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	appDir := filepath.Join(tmp, "Applications")
+	sysAppDir := filepath.Join(tmp, "SysApps")
+	sysLib := filepath.Join(tmp, "SysLib")
+
+	// Input Methods (must be indexed read-only for orphans, never listed by ListInstalledApps).
+	makeApp(t, filepath.Join(sysLib, "Input Methods"), "CustomIME.app")
+	makeApp(t, filepath.Join(home, "Library", "Input Methods"), "UserIME.app")
+
+	// Regular installed apps.
+	makeApp(t, appDir, "Microsoft Word.app")
+	makeApp(t, appDir, "Dropbox.app")
+	makeApp(t, appDir, "Open Tool.app")
+
+	runner := &fakeRunner{
+		fn: func(name string, args ...string) (macos.CmdResult, error) {
+			joined := strings.Join(args, " ")
+			if name != "plutil" {
+				return macos.CmdResult{}, nil
+			}
+			switch {
+			case strings.Contains(joined, "CustomIME.app"):
+				return macos.CmdResult{Stdout: plistJSON("com.example.customime", "CustomIME", "CustomIME")}, nil
+			case strings.Contains(joined, "UserIME.app"):
+				return macos.CmdResult{Stdout: plistJSON("com.example.userime", "UserIME", "UserIME")}, nil
+			case strings.Contains(joined, "Microsoft Word.app"):
+				return macos.CmdResult{Stdout: plistJSON("com.microsoft.Word", "Microsoft Word", "Microsoft Word")}, nil
+			case strings.Contains(joined, "Dropbox.app"):
+				return macos.CmdResult{Stdout: plistJSON("com.getdropbox.dropbox", "Dropbox", "Dropbox")}, nil
+			case strings.Contains(joined, "Open Tool.app"):
+				return macos.CmdResult{Stdout: plistJSON("com.example.opentool", "Open Tool", "OpenTool")}, nil
+			}
+			return macos.CmdResult{}, nil
+		},
+	}
+
+	// Empty OrphanIgnoreNames verifies built-in baseline cannot be erased by config.
+	opts := Options{
+		HomeDir:          home,
+		AppDirs:          []string{appDir},
+		SystemAppDirs:    []string{sysAppDir},
+		SystemLibraryDir: sysLib,
+		Config:           config.Config{},
+		Runner:           runner,
+	}
+
+	listed := ListInstalledApps(context.Background(), opts)
+	if len(listed) != 3 {
+		t.Fatalf("ListInstalledApps must exclude Input Methods; got %d apps: %+v", len(listed), listed)
+	}
+	for _, a := range listed {
+		if a.Name == "CustomIME" || a.Name == "UserIME" {
+			t.Fatalf("Input Method leaked into ListInstalledApps: %+v", a)
+		}
+	}
+
+	// Must be skipped.
+	writeFile(t, filepath.Join(home, "Library", "Caches", "CustomIME", "cache"), 64)
+	writeFile(t, filepath.Join(home, "Library", "Application Support", "UserIME", "data"), 64)
+	writeFile(t, filepath.Join(home, "Library", "Application Support", "iCloud", "data"), 64)
+	writeFile(t, filepath.Join(home, "Library", "Application Support", "ContextStoreAgent", "db"), 64)
+	writeFile(t, filepath.Join(home, "Library", "Application Support", "go", "telemetry"), 64)
+	writeFile(t, filepath.Join(home, "Library", "Application Support", "Microsoft", "shared"), 64)
+	writeFile(t, filepath.Join(home, "Library", "Caches", "Microsoft AutoUpdate", "state"), 64)
+	writeFile(t, filepath.Join(home, "Library", "Caches", "DropboxUpdater", "state"), 64)
+	writeFile(t, filepath.Join(home, "Library", "Caches", "DropboxUpdateClient", "state"), 64)
+	writeFile(t, filepath.Join(home, "Library", "Caches", "com.dropbox.DropboxUpdater", "state"), 64)
+
+	// Must still be detected (zero false negatives).
+	wantOrphans := map[string]bool{
+		filepath.Join(home, "Library", "Application Support", "Microsoft Edge"): true,
+		filepath.Join(home, "Library", "Caches", "OldGhostUpdater"):             true,
+		filepath.Join(home, "Library", "Caches", "com.ghost.go.tool"):           true,
+		filepath.Join(home, "Library", "Application Support", "Open"):           true,
+	}
+	for p := range wantOrphans {
+		writeFile(t, filepath.Join(p, "data"), 128)
+	}
+
+	rep := ScanOrphans(context.Background(), opts)
+	if len(rep.Orphans) != len(wantOrphans) {
+		t.Fatalf("expected exactly %d orphans, got %d: %+v", len(wantOrphans), len(rep.Orphans), rep.Orphans)
+	}
+	for _, o := range rep.Orphans {
+		if !wantOrphans[o.Path] {
+			t.Fatalf("unexpected orphan detected: %+v", o)
 		}
 	}
 }

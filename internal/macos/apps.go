@@ -51,6 +51,18 @@ func DefaultSystemAppDirs() []string {
 	}
 }
 
+// DefaultInputMethodDirs returns macOS Input Method bundle directories (used for read-only orphan indexing only).
+func DefaultInputMethodDirs(systemLibDir, homeDir string) []string {
+	var dirs []string
+	if strings.TrimSpace(systemLibDir) != "" {
+		dirs = append(dirs, filepath.Join(filepath.Clean(systemLibDir), "Input Methods"))
+	}
+	if strings.TrimSpace(homeDir) != "" {
+		dirs = append(dirs, filepath.Join(filepath.Clean(homeDir), "Library", "Input Methods"))
+	}
+	return dirs
+}
+
 // InspectAppBundle reads Info.plist metadata (with fallback to `defaults read`) and optional codesign TeamID.
 func InspectAppBundle(ctx context.Context, r Runner, appPath string, includeCodesign bool) (AppBundle, error) {
 	clean := filepath.Clean(appPath)
