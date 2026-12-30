@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 )
 
 // MenuAction identifies the workflow selected from the main interactive menu.
@@ -32,10 +33,24 @@ var defaultMenuEntries = []menuEntry{
 	{ActionOrphans, "孤儿残留", "扫描 ~/Library 中已卸载应用的残留文件"},
 }
 
+const menuLogoMinWidth = 56
+
+var (
+	logoTop        = lipgloss.NewStyle().Foreground(lipgloss.Color("45"))
+	logoTopWhiteBg = lipgloss.NewStyle().Foreground(lipgloss.Color("45")).Background(lipgloss.Color("255"))
+	logoTopDarkBg  = lipgloss.NewStyle().Foreground(lipgloss.Color("45")).Background(lipgloss.Color("235"))
+	logoMid        = lipgloss.NewStyle().Foreground(lipgloss.Color("39"))
+	logoMidDarkBg  = lipgloss.NewStyle().Foreground(lipgloss.Color("39")).Background(lipgloss.Color("235"))
+	logoMidWhiteBg = lipgloss.NewStyle().Foreground(lipgloss.Color("39")).Background(lipgloss.Color("255"))
+	logoBot        = lipgloss.NewStyle().Foreground(lipgloss.Color("33"))
+	logoBotWhiteBg = lipgloss.NewStyle().Foreground(lipgloss.Color("33")).Background(lipgloss.Color("255"))
+)
+
 // MenuModel is the BubbleTea model for the root interactive command menu.
 type MenuModel struct {
 	DryRun      bool
 	Cursor      int
+	Width       int
 	Choice      MenuAction
 	Quitted     bool
 	ConfirmQuit bool
@@ -67,6 +82,10 @@ func NewMenuModelWithSelection(dryRun bool, initial MenuAction) MenuModel {
 func (m MenuModel) Init() tea.Cmd { return nil }
 
 func (m MenuModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if ws, ok := msg.(tea.WindowSizeMsg); ok {
+		m.Width = ws.Width
+		return m, nil
+	}
 	if km, ok := msg.(tea.KeyMsg); ok {
 		if m.ConfirmQuit {
 			switch km.String() {
@@ -101,14 +120,31 @@ func (m MenuModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func renderMenuBanner(dryRun bool, width int) string {
+	title := titleStyle.Render("macdr") + " · macOS 工作站维护"
+	subtitle := subtitleStyle.Render("APFS · 基线 · 清理 · 卸载")
+	if width > 0 && width < menuLogoMinWidth {
+		if dryRun {
+			title += " " + warnStyle.Render("[仅预览]")
+		}
+		return title + "\n" + subtitle
+	}
+	if dryRun {
+		title += "  " + warnStyle.Render("[仅预览]")
+	}
+	lines := []string{
+		logoTop.Render("▀▄▄█") + logoTopWhiteBg.Render("▀") + logoTopDarkBg.Render("▀▀") + logoTop.Render("█    ▄▄ "),
+		logoMid.Render(" ███") + logoMidDarkBg.Render("▄▄▄") + logoMid.Render("▀") + logoMidWhiteBg.Render("▀") + logoMid.Render("▀") + logoMidWhiteBg.Render("▀") + logoMid.Render("▀") + logoMidWhiteBg.Render("▀") + logoMid.Render("▀") + logoMidWhiteBg.Render("▀") + "   " + title,
+		logoMid.Render(" ████          ") + "   " + subtitle,
+		logoBot.Render(" ▀███▄▄") + logoBotWhiteBg.Render("▄") + logoBot.Render("▄") + logoBotWhiteBg.Render("▄") + logoBot.Render("▄") + logoBotWhiteBg.Render("▄") + logoBot.Render("▄") + logoBotWhiteBg.Render("▄") + logoBot.Render(" "),
+		logoBot.Render("   ▀▀▀▀▀▀▀▀▀▀  "),
+	}
+	return strings.Join(lines, "\n")
+}
+
 func (m MenuModel) View() string {
 	var b strings.Builder
-	header := "macdr (mdr) — macOS 工作站维护工具"
-	if m.DryRun {
-		header += " [仅预览]"
-	}
-	b.WriteString(titleStyle.Render(header) + "\n")
-	b.WriteString(subtitleStyle.Render("请选择要执行的功能：") + "\n\n")
+	b.WriteString(renderMenuBanner(m.DryRun, m.Width) + "\n\n")
 
 	for i, e := range m.entries {
 		prefix := "  "

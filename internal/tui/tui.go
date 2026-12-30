@@ -19,7 +19,7 @@ import (
 var (
 	titleStyle    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("39"))
 	subtitleStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
-	cursorStyle   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("212"))
+	cursorStyle   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("39"))
 	selectedStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("42"))
 	lockedStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("196"))
 	warnStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
