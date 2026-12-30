@@ -49,17 +49,19 @@ func newRootCmd() *cobra.Command {
 				return cmd.Help()
 			}
 			ctx := cmd.Context()
+			var lastAction tui.MenuAction
 			for {
 				if ctx.Err() != nil {
 					return nil
 				}
-				action, err := tui.RunMainMenu(gf.dryRun)
+				action, err := tui.RunMainMenuWithSelection(gf.dryRun, lastAction)
 				if err != nil {
 					return err
 				}
 				if action == tui.ActionQuit {
 					return nil
 				}
+				lastAction = action
 				cfg, err := loadConfigForMenu(gf)
 				if err != nil {
 					return err

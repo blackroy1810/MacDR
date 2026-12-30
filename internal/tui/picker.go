@@ -15,6 +15,15 @@ import (
 
 const pickerPageSize = 14
 
+// PickerState captures the interactive state of PickerModel so returning from
+// a child view restores the user's filter, sort order, cursor, and scroll offset.
+type PickerState struct {
+	Filter string
+	Sort   SortMode
+	Cursor int
+	Offset int
+}
+
 // PickerModel is a live-filtering BubbleTea application picker.
 type PickerModel struct {
 	All        []macos.AppBundle
@@ -34,15 +43,48 @@ type PickerModel struct {
 
 // NewPickerModel creates an app picker over apps.
 func NewPickerModel(apps []macos.AppBundle) PickerModel {
+	return NewPickerModelWithState(apps, PickerState{Sort: SortBySizeDesc})
+}
+
+// NewPickerModelWithState creates an app picker restoring prior filter, sort,
+// cursor position, and scroll offset (safely clamped to the filtered list).
+func NewPickerModelWithState(apps []macos.AppBundle, state PickerState) PickerModel {
 	copied := make([]macos.AppBundle, len(apps))
 	copy(copied, apps)
 	m := PickerModel{
 		All:    copied,
-		Sort:   SortBySizeDesc,
+		Filter: state.Filter,
+		Sort:   state.Sort,
 		Height: pickerPageSize,
 	}
 	m.applyFilter()
+	if len(m.Filtered) > 0 {
+		cur := state.Cursor
+		if cur < 0 {
+			cur = 0
+		}
+		if cur >= len(m.Filtered) {
+			cur = len(m.Filtered) - 1
+		}
+		m.Cursor = cur
+		off := state.Offset
+		if off < 0 {
+			off = 0
+		}
+		m.Offset = off
+		m.ensureVisible()
+	}
 	return m
+}
+
+// State returns a snapshot of the picker's filter, sort mode, cursor, and offset.
+func (m PickerModel) State() PickerState {
+	return PickerState{
+		Filter: m.Filter,
+		Sort:   m.Sort,
+		Cursor: m.Cursor,
+		Offset: m.Offset,
+	}
 }
 
 func (m *PickerModel) applyFilter() {
@@ -97,6 +139,16 @@ func (m *PickerModel) ensureVisible() {
 	page := m.Height
 	if page <= 0 {
 		page = pickerPageSize
+	}
+	maxOffset := len(m.Filtered) - page
+	if maxOffset < 0 {
+		maxOffset = 0
+	}
+	if m.Offset > maxOffset {
+		m.Offset = maxOffset
+	}
+	if m.Offset < 0 {
+		m.Offset = 0
 	}
 	if m.Cursor < m.Offset {
 		m.Offset = m.Cursor

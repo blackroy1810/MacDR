@@ -87,10 +87,16 @@ func IsTTY(f *os.File) bool {
 
 // RunMainMenu launches the interactive main menu and returns the chosen action.
 func RunMainMenu(dryRun bool) (MenuAction, error) {
+	return RunMainMenuWithSelection(dryRun, ActionQuit)
+}
+
+// RunMainMenuWithSelection launches the interactive main menu with the cursor
+// initially positioned on initial if present.
+func RunMainMenuWithSelection(dryRun bool, initial MenuAction) (MenuAction, error) {
 	if !IsTTY(os.Stdin) || !IsTTY(os.Stdout) {
 		return ActionQuit, fmt.Errorf("交互式主菜单需要 TTY 终端")
 	}
-	m := NewMenuModel(dryRun)
+	m := NewMenuModelWithSelection(dryRun, initial)
 	p := tea.NewProgram(m, tea.WithAltScreen())
 	final, err := p.Run()
 	if err != nil {
@@ -167,22 +173,29 @@ func RunChecklist(title, subtitle string, items []ChecklistItem) ([]ChecklistIte
 
 // RunAppPicker launches the searchable application picker and returns the selected AppBundle (or nil if canceled).
 func RunAppPicker(apps []macos.AppBundle) (*macos.AppBundle, error) {
+	sel, _, err := RunAppPickerWithState(apps, PickerState{})
+	return sel, err
+}
+
+// RunAppPickerWithState launches the searchable application picker restoring state
+// and returns the selected AppBundle plus the picker state for restoring on return.
+func RunAppPickerWithState(apps []macos.AppBundle, state PickerState) (*macos.AppBundle, PickerState, error) {
 	if !IsTTY(os.Stdin) || !IsTTY(os.Stdout) {
-		return nil, fmt.Errorf("交互式应用选择器需要 TTY 终端")
+		return nil, state, fmt.Errorf("交互式应用选择器需要 TTY 终端")
 	}
-	m := NewPickerModel(apps)
+	m := NewPickerModelWithState(apps, state)
 	p := tea.NewProgram(m, tea.WithAltScreen())
 	final, err := p.Run()
 	if err != nil {
-		return nil, err
+		return nil, state, err
 	}
 	if fm, ok := final.(PickerModel); ok {
 		if fm.Interrupted {
-			return nil, ErrInterrupted
+			return nil, fm.State(), ErrInterrupted
 		}
-		return fm.Selected, nil
+		return fm.Selected, fm.State(), nil
 	}
-	return nil, nil
+	return nil, state, nil
 }
 
 // RunSpaceTree launches the interactive APFS disk space explorer.
