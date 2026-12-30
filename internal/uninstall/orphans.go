@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
 
 	"macdr/internal/config"
 	"macdr/internal/macos"
@@ -87,6 +88,72 @@ type appIndex struct {
 	ignores map[string]bool
 }
 
+var genericVendorTokens = map[string]bool{
+	"com": true, "org": true, "net": true, "io": true, "app": true,
+	"dev": true, "web": true, "mac": true, "macos": true, "osx": true,
+	"local": true, "github": true, "gitlab": true, "todesktop": true,
+	"electron": true, "googlecode": true, "sourceforge": true, "bitbucket": true,
+	"software": true, "studio": true, "labs": true, "cloud": true, "system": true,
+	"client": true, "helper": true, "tools": true, "utils": true, "utility": true,
+	"utilities": true, "install": true, "uninstall": true, "setup": true,
+	"update": true, "updater": true, "open": true, "free": true, "easy": true,
+	"fast": true, "smart": true, "mini": true, "lite": true, "auto": true,
+	"super": true, "quick": true, "simple": true, "clean": true, "code": true,
+	"visual": true, "remote": true, "desktop": true, "music": true, "video": true,
+	"photo": true, "audio": true, "file": true, "disk": true, "home": true,
+	"work": true, "office": true, "global": true, "public": true, "private": true,
+	"shared": true, "common": true, "core": true, "base": true, "main": true,
+	"test": true, "demo": true, "python": true, "the": true, "my": true, "new": true,
+}
+
+var helperSuffixes = []string{
+	"crashreporter",
+	"autoupdater",
+	"autoupdate",
+	"updateclient",
+	"crashpad",
+	"launcher",
+	"companion",
+	"services",
+	"updater",
+	"service",
+	"update",
+	"helper",
+	"client",
+	"daemon",
+	"broker",
+	"shipit",
+	"agent",
+	"sync",
+}
+
+func hasLetter(s string) bool {
+	for _, r := range s {
+		if unicode.IsLetter(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func stripHelperSuffixes(comp string) string {
+	cur := comp
+	for pass := 0; pass < 2; pass++ {
+		trimmed := false
+		for _, suf := range helperSuffixes {
+			if strings.HasSuffix(cur, suf) && len(cur)-len(suf) >= 4 {
+				cur = cur[:len(cur)-len(suf)]
+				trimmed = true
+				break
+			}
+		}
+		if !trimmed {
+			break
+		}
+	}
+	return cur
+}
+
 func buildAppIndex(apps []macos.AppBundle, ignoreNames []string) appIndex {
 	mergedIgnores := make([]string, 0, len(ignoreNames)+len(config.BuiltinProtectedOrphanNames()))
 	mergedIgnores = append(mergedIgnores, config.BuiltinProtectedOrphanNames()...)
@@ -110,17 +177,30 @@ func buildAppIndex(apps []macos.AppBundle, ignoreNames []string) appIndex {
 		}
 	}
 
+	addVendorFromName := func(raw string) {
+		fields := strings.Fields(raw)
+		if len(fields) < 2 {
+			return
+		}
+		first := strings.ToLower(strings.TrimSpace(fields[0]))
+		if len(first) >= 4 && !genericVendorTokens[first] && hasLetter(first) {
+			idx.vendors[first] = true
+		}
+	}
+
 	for _, a := range apps {
 		base := strings.TrimSuffix(filepath.Base(a.Path), ".app")
 		addToken(a.Name)
 		addToken(base)
 		addToken(a.Executable)
+		addVendorFromName(a.Name)
+		addVendorFromName(base)
 		if bid := strings.ToLower(strings.TrimSpace(a.BundleID)); bid != "" {
 			addToken(bid)
 			parts := strings.Split(bid, ".")
 			if len(parts) >= 2 {
 				idx.vendors[parts[0]+"."+parts[1]] = true
-				if len(parts[1]) >= 3 && parts[1] != "com" && parts[1] != "org" && parts[1] != "net" {
+				if len(parts[1]) >= 3 && !genericVendorTokens[parts[1]] {
 					idx.vendors[parts[1]] = true
 				}
 			}
@@ -153,7 +233,7 @@ func (idx appIndex) shouldSkip(name string) bool {
 	if builtinSkipExact[low] {
 		return true
 	}
-	if idx.ignores[low] || idx.exact[low] {
+	if idx.ignores[low] || idx.exact[low] || idx.vendors[low] {
 		return true
 	}
 	// Skip hyphen-suffixed helper caches belonging to installed apps or ignored dev tools
@@ -167,13 +247,25 @@ func (idx appIndex) shouldSkip(name string) bool {
 	if len(comp) >= 3 && idx.compact[comp] {
 		return true
 	}
+	if stripped := stripHelperSuffixes(comp); stripped != comp && len(stripped) >= 4 {
+		if idx.exact[stripped] || idx.compact[stripped] || idx.vendors[stripped] || idx.ignores[stripped] {
+			return true
+		}
+	}
 
 	// Reverse-DNS vendor/prefix check against ignore list and installed app vendors.
 	if strings.Contains(low, ".") {
 		parts := strings.Split(low, ".")
 		if len(parts) >= 2 {
 			prefix := parts[0] + "." + parts[1]
-			if idx.vendors[prefix] || idx.vendors[parts[1]] || idx.ignores[parts[1]] {
+			if idx.vendors[prefix] || idx.vendors[parts[1]] || idx.ignores[parts[1]] ||
+				(len(parts[1]) >= 4 && !genericVendorTokens[parts[1]] && idx.exact[parts[1]]) {
+				return true
+			}
+		}
+		last := compactToken(parts[len(parts)-1])
+		if stripped := stripHelperSuffixes(last); stripped != last && len(stripped) >= 4 {
+			if idx.exact[stripped] || idx.compact[stripped] {
 				return true
 			}
 		}
@@ -190,7 +282,10 @@ func (idx appIndex) shouldSkip(name string) bool {
 // any installed app (user or system) and are not in OrphanIgnoreNames or Apple prefixes.
 func ScanOrphans(ctx context.Context, opts Options) OrphanReport {
 	o := opts.withDefaults()
-	searchDirs := append(append([]string{}, o.AppDirs...), o.SystemAppDirs...)
+	searchDirs := make([]string, 0, len(o.AppDirs)+len(o.SystemAppDirs)+len(o.InputMethodDirs))
+	searchDirs = append(searchDirs, o.AppDirs...)
+	searchDirs = append(searchDirs, o.SystemAppDirs...)
+	searchDirs = append(searchDirs, o.InputMethodDirs...)
 	apps := macos.DiscoverApps(ctx, o.Runner, searchDirs, false)
 	idx := buildAppIndex(apps, o.Config.OrphanIgnoreNames)
 

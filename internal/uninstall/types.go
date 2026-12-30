@@ -18,6 +18,7 @@ type Options struct {
 	HomeDir          string
 	AppDirs          []string
 	SystemAppDirs    []string
+	InputMethodDirs  []string
 	BinDirs          []string
 	SystemLibraryDir string
 	Config           config.Config
@@ -56,6 +57,9 @@ func (o *Options) withDefaults() Options {
 		out.SystemLibraryDir = "/Library"
 	} else {
 		out.SystemLibraryDir = filepath.Clean(out.SystemLibraryDir)
+	}
+	if len(out.InputMethodDirs) == 0 {
+		out.InputMethodDirs = macos.DefaultInputMethodDirs(out.SystemLibraryDir, out.HomeDir)
 	}
 	if out.Runner == nil {
 		out.Runner = macos.ExecRunner{}
