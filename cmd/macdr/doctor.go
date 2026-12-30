@@ -41,18 +41,47 @@ func newDoctorCmd(gf *globalFlags) *cobra.Command {
 				rep = doctor.Run(cmd.Context(), opts)
 			}
 			if fix {
-				var confirmFn func(doctor.CheckResult) bool
+				var (
+					confirmFn      func(doctor.CheckResult) bool
+					fixInterrupted bool
+					sudoAuthed     bool
+				)
 				if !gf.dryRun {
 					if gf.jsonOutput {
 						confirmFn = func(_ doctor.CheckResult) bool { return false }
 					} else {
 						confirmFn = func(c doctor.CheckResult) bool {
+							if fixInterrupted {
+								return false
+							}
 							prompt := fmt.Sprintf("是否应用修复 %s（%s）？\n  %s\n确认", c.FixID, c.Name, c.FixPreview)
-							return promptConfirm(os.Stdin, os.Stderr, prompt)
+							confirmed, interrupted := promptConfirmResult(os.Stdin, os.Stderr, prompt)
+							if interrupted {
+								fixInterrupted = true
+								return false
+							}
+							if !confirmed {
+								return false
+							}
+							if doctor.FixNeedsSudo(c.FixID) && os.Geteuid() != 0 && !sudoAuthed {
+								ok, serr := ensureSudoAuth(cmd.Context(), gf, fmt.Sprintf("macdr doctor — 修复 %s 需要管理员权限", c.FixID), []string{c.FixPreview})
+								if errors.Is(serr, tui.ErrInterrupted) {
+									fixInterrupted = true
+									return false
+								}
+								if !ok {
+									return false
+								}
+								sudoAuthed = true
+							}
+							return true
 						}
 					}
 				}
 				doctor.ApplyFixes(cmd.Context(), opts, &rep, gf.dryRun, confirmFn)
+				if fixInterrupted {
+					return nil
+				}
 			}
 			if gf.jsonOutput {
 				return ui.WriteJSON(os.Stdout, types.NewEnvelope("doctor", gf.dryRun, rep))

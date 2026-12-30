@@ -51,6 +51,16 @@ func ApplyFixes(ctx context.Context, opts Options, report *Report, dryRun bool, 
 	return results
 }
 
+// FixNeedsSudo reports whether applying fixID requires administrator (sudo) privileges.
+func FixNeedsSudo(fixID string) bool {
+	switch fixID {
+	case "fix_telemetry", "fix_tm_exclusions", "fix_tm_snapshots", "fix_power":
+		return true
+	default:
+		return false
+	}
+}
+
 func executeFix(ctx context.Context, o Options, c CheckResult) FixResult {
 	fr := FixResult{
 		FixID:   c.FixID,
@@ -73,18 +83,18 @@ func executeFix(ctx context.Context, o Options, c CheckResult) FixResult {
 			}
 			script := fmt.Sprintf("printf '%%s\\n' %s | tee -a %s >/dev/null",
 				joinShellQuoted(lines), shellQuote(o.HostsPath))
-			if res, err := o.Runner.Run(ctx, "sudo", "sh", "-c", script); err != nil {
+			if res, err := o.Runner.Run(ctx, "sudo", "-n", "sh", "-c", script); err != nil {
 				fr.Status = "error"
 				fr.Message = formatCmdErr(res.Stderr, err)
 				return fr
 			}
 		}
-		if res, err := o.Runner.Run(ctx, "sudo", "dscacheutil", "-flushcache"); err != nil {
+		if res, err := o.Runner.Run(ctx, "sudo", "-n", "dscacheutil", "-flushcache"); err != nil {
 			fr.Status = "error"
 			fr.Message = formatCmdErr(res.Stderr, err)
 			return fr
 		}
-		if res, err := o.Runner.Run(ctx, "sudo", "killall", "-HUP", "mDNSResponder"); err != nil {
+		if res, err := o.Runner.Run(ctx, "sudo", "-n", "killall", "-HUP", "mDNSResponder"); err != nil {
 			fr.Status = "error"
 			fr.Message = formatCmdErr(res.Stderr, err)
 			return fr
@@ -106,7 +116,7 @@ func executeFix(ctx context.Context, o Options, c CheckResult) FixResult {
 			return fr
 		}
 		for _, m := range missing {
-			if res, err := o.Runner.Run(ctx, "sudo", "tmutil", "addexclusion", "-p", m); err != nil {
+			if res, err := o.Runner.Run(ctx, "sudo", "-n", "tmutil", "addexclusion", "-p", m); err != nil {
 				fr.Status = "error"
 				fr.Message = formatCmdErr(res.Stderr, err)
 				return fr
@@ -117,7 +127,7 @@ func executeFix(ctx context.Context, o Options, c CheckResult) FixResult {
 		return fr
 
 	case "fix_tm_snapshots":
-		if res, err := o.Runner.Run(ctx, "sudo", "tmutil", "thinlocalsnapshots", "/System/Volumes/Data", "50000000000", "4"); err != nil {
+		if res, err := o.Runner.Run(ctx, "sudo", "-n", "tmutil", "thinlocalsnapshots", "/System/Volumes/Data", "50000000000", "4"); err != nil {
 			fr.Status = "error"
 			fr.Message = formatCmdErr(res.Stderr, err)
 			return fr
@@ -127,7 +137,7 @@ func executeFix(ctx context.Context, o Options, c CheckResult) FixResult {
 		return fr
 
 	case "fix_power":
-		if res, err := o.Runner.Run(ctx, "sudo", "pmset", "-c", "womp", "0", "powernap", "0"); err != nil {
+		if res, err := o.Runner.Run(ctx, "sudo", "-n", "pmset", "-c", "womp", "0", "powernap", "0"); err != nil {
 			fr.Status = "error"
 			fr.Message = formatCmdErr(res.Stderr, err)
 			return fr
