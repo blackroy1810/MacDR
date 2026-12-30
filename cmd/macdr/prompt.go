@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -14,26 +15,53 @@ func isTerminal(f *os.File) bool {
 	return tui.IsTTY(f)
 }
 
-// promptConfirm reads a y/N response from stdin while prompting on stderr.
-// It safely defaults to false when non-TTY, EOF, or invalid input.
-func promptConfirm(in io.Reader, errOut io.Writer, prompt string) bool {
-	if f, ok := in.(*os.File); ok && !isTerminal(f) {
-		return false
+// promptConfirmResult reads a confirmation response. On real TTYs it uses an
+// inline single-key BubbleTea prompt supporting Esc/n/←/Backspace/q/Enter to
+// cancel immediately and Ctrl+C with in-place quit confirmation. It safely
+// defaults to (false, false) when non-TTY, EOF, or invalid input.
+func promptConfirmResult(in io.Reader, errOut io.Writer, prompt string) (confirmed bool, interrupted bool) {
+	if f, ok := in.(*os.File); ok {
+		if !isTerminal(f) {
+			return false, false
+		}
+		if outFile, okOut := errOut.(*os.File); okOut && isTerminal(outFile) {
+			c, err := tui.RunConfirm(prompt, errOut)
+			if errors.Is(err, tui.ErrInterrupted) {
+				return false, true
+			}
+			if err != nil {
+				return false, false
+			}
+			return c, false
+		}
 	}
 	fmt.Fprintf(errOut, "%s [y/N]: ", prompt)
 	reader := bufio.NewReader(in)
 	line, err := reader.ReadString('\n')
 	if err != nil && strings.TrimSpace(line) == "" {
-		return false
+		return false, false
 	}
 	ans := strings.ToLower(strings.TrimSpace(line))
-	return ans == "y" || ans == "yes"
+	return ans == "y" || ans == "yes", false
 }
 
-func waitReturnToMenu(in io.Reader, out io.Writer) {
-	if f, ok := in.(*os.File); ok && !isTerminal(f) {
-		return
+// promptConfirm reads a y/N response from stdin while prompting on stderr.
+// It safely defaults to false when non-TTY, EOF, or invalid input.
+func promptConfirm(in io.Reader, errOut io.Writer, prompt string) bool {
+	confirmed, _ := promptConfirmResult(in, errOut, prompt)
+	return confirmed
+}
+
+func waitReturnToMenu(in io.Reader, out io.Writer) error {
+	if f, ok := in.(*os.File); ok {
+		if !isTerminal(f) {
+			return nil
+		}
+		if outFile, okOut := out.(*os.File); okOut && isTerminal(outFile) {
+			return tui.RunWaitReturn(out)
+		}
 	}
 	fmt.Fprint(out, "\n按回车返回主菜单...")
 	_, _ = bufio.NewReader(in).ReadString('\n')
+	return nil
 }

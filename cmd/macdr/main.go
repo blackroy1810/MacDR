@@ -68,7 +68,9 @@ func newRootCmd() *cobra.Command {
 				case tui.ActionDoctor:
 					rep := doctor.Run(ctx, doctor.Options{Config: cfg})
 					ui.RenderDoctor(os.Stdout, rep)
-					waitReturnToMenu(os.Stdin, os.Stderr)
+					if errors.Is(waitReturnToMenu(os.Stdin, os.Stderr), tui.ErrInterrupted) {
+						return nil
+					}
 				case tui.ActionSpace:
 					if err := runSpaceWorkflow(ctx, gf, cfg, "", 20, true); err != nil {
 						if errors.Is(err, tui.ErrInterrupted) {
@@ -91,31 +93,46 @@ func newRootCmd() *cobra.Command {
 					}
 					ui.RenderClean(os.Stdout, preview, true)
 					if gf.dryRun {
-						waitReturnToMenu(os.Stdin, os.Stderr)
+						if errors.Is(waitReturnToMenu(os.Stdin, os.Stderr), tui.ErrInterrupted) {
+							return nil
+						}
 						continue
 					}
-					if !promptConfirm(os.Stdin, os.Stderr, "是否继续执行实时清理（第一层与第二层）？") {
-						fmt.Fprintln(os.Stdout, "已取消，未删除任何文件。")
-						waitReturnToMenu(os.Stdin, os.Stderr)
+					confirmed, interrupted := promptConfirmResult(os.Stdin, os.Stderr, "是否继续执行实时清理（第一层与第二层）？")
+					if interrupted {
+						return nil
+					}
+					if !confirmed {
 						continue
 					}
 					liveGate, gerr := safety.NewGate(false)
 					if gerr != nil {
 						return gerr
 					}
+					cleanInterrupted := false
 					live, cerr := clean.Run(ctx, clean.Options{
 						DryRun: false,
 						Config: cfg,
 						Gate:   liveGate,
 						ConfirmFn: func(p string) bool {
-							return promptConfirm(os.Stdin, os.Stderr, p)
+							c, inter := promptConfirmResult(os.Stdin, os.Stderr, p)
+							if inter {
+								cleanInterrupted = true
+								return false
+							}
+							return c
 						},
 					})
 					if cerr != nil {
 						return cerr
 					}
+					if cleanInterrupted {
+						return nil
+					}
 					ui.RenderClean(os.Stdout, live, false)
-					waitReturnToMenu(os.Stdin, os.Stderr)
+					if errors.Is(waitReturnToMenu(os.Stdin, os.Stderr), tui.ErrInterrupted) {
+						return nil
+					}
 				case tui.ActionUninstall:
 					gate, gerr := safety.NewGate(gf.dryRun)
 					if gerr != nil {
@@ -133,7 +150,9 @@ func newRootCmd() *cobra.Command {
 						return uerr
 					}
 					if acted {
-						waitReturnToMenu(os.Stdin, os.Stderr)
+						if errors.Is(waitReturnToMenu(os.Stdin, os.Stderr), tui.ErrInterrupted) {
+							return nil
+						}
 					}
 				case tui.ActionOrphans:
 					gate, gerr := safety.NewGate(gf.dryRun)
@@ -152,7 +171,9 @@ func newRootCmd() *cobra.Command {
 						return oerr
 					}
 					if acted {
-						waitReturnToMenu(os.Stdin, os.Stderr)
+						if errors.Is(waitReturnToMenu(os.Stdin, os.Stderr), tui.ErrInterrupted) {
+							return nil
+						}
 					}
 				default:
 					return nil
