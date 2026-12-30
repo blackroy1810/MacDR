@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -44,7 +45,7 @@ func newUninstallCmd(gf *globalFlags) *cobra.Command {
 				Gate:   gate,
 			}
 			if orphans {
-				_, err := runOrphansFlow(cmd.Context(), gf, opts, yes, selectPaths)
+				_, err := runOrphansFlow(cmd.Context(), gf, opts, yes, selectPaths, false)
 				if errors.Is(err, tui.ErrInterrupted) || errors.Is(err, tui.ErrReturnToMenu) || errors.Is(err, tui.ErrCanceled) {
 					return nil
 				}
@@ -54,7 +55,7 @@ func newUninstallCmd(gf *globalFlags) *cobra.Command {
 			if len(args) == 1 {
 				query = args[0]
 			}
-			_, err = runUninstallFlow(cmd.Context(), gf, opts, query, yes, selectPaths)
+			_, err = runUninstallFlow(cmd.Context(), gf, opts, query, yes, selectPaths, false)
 			if errors.Is(err, tui.ErrInterrupted) || errors.Is(err, tui.ErrReturnToMenu) || errors.Is(err, tui.ErrCanceled) {
 				return nil
 			}
@@ -68,7 +69,7 @@ func newUninstallCmd(gf *globalFlags) *cobra.Command {
 	return cmd
 }
 
-func runOrphansFlow(ctx context.Context, gf *globalFlags, opts uninstall.Options, yes bool, selectPaths []string) (bool, error) {
+func runOrphansFlow(ctx context.Context, gf *globalFlags, opts uninstall.Options, yes bool, selectPaths []string, altScreenReport bool) (bool, error) {
 	var rep uninstall.OrphanReport
 	if shouldShowLoading(gf) {
 		loaded, lerr := tui.RunWithLoading(ctx, "macdr 孤儿残留 — 残留扫描", "正在比对已安装应用并扫描 ~/Library 孤儿残留...", func(lctx context.Context) (uninstall.OrphanReport, error) {
@@ -89,6 +90,14 @@ func runOrphansFlow(ctx context.Context, gf *globalFlags, opts uninstall.Options
 	if gf.dryRun {
 		if gf.jsonOutput {
 			return true, ui.WriteJSON(os.Stdout, types.NewEnvelope("uninstall --orphans", true, rep))
+		}
+		if altScreenReport && interactive {
+			var buf bytes.Buffer
+			ui.RenderOrphans(&buf, rep, true)
+			if err := tui.RunReportViewer("macdr 孤儿残留 — 仅预览", buf.String()); err != nil {
+				return false, err
+			}
+			return true, nil
 		}
 		ui.RenderOrphans(os.Stdout, rep, true)
 		return true, nil
@@ -133,6 +142,14 @@ func runOrphansFlow(ctx context.Context, gf *globalFlags, opts uninstall.Options
 	}
 
 	if len(rep.Orphans) == 0 {
+		if altScreenReport && interactive {
+			var buf bytes.Buffer
+			ui.RenderOrphans(&buf, rep, false)
+			if err := tui.RunReportViewer("macdr 孤儿残留 — 扫描结果", buf.String()); err != nil {
+				return false, err
+			}
+			return true, nil
+		}
 		ui.RenderOrphans(os.Stdout, rep, false)
 		return true, nil
 	}
@@ -169,7 +186,9 @@ func runOrphansFlow(ctx context.Context, gf *globalFlags, opts uninstall.Options
 		return false, err
 	}
 	if !confirmed {
-		fmt.Fprintln(os.Stdout, "已取消，未删除任何文件。")
+		if !altScreenReport {
+			fmt.Fprintln(os.Stdout, "已取消，未删除任何文件。")
+		}
 		return false, nil
 	}
 	selected := make(map[string]bool)
@@ -179,15 +198,25 @@ func runOrphansFlow(ctx context.Context, gf *globalFlags, opts uninstall.Options
 		}
 	}
 	if len(selected) == 0 {
-		fmt.Fprintln(os.Stdout, "未选择任何项目，未删除任何文件。")
+		if !altScreenReport {
+			fmt.Fprintln(os.Stdout, "未选择任何项目，未删除任何文件。")
+		}
 		return false, nil
 	}
 	rep = uninstall.ExecuteOrphans(ctx, opts, rep, selected)
+	if altScreenReport && interactive {
+		var buf bytes.Buffer
+		ui.RenderOrphans(&buf, rep, false)
+		if err := tui.RunReportViewer("macdr 孤儿残留 — 清理结果", buf.String()); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
 	ui.RenderOrphans(os.Stdout, rep, false)
 	return true, nil
 }
 
-func runUninstallFlow(ctx context.Context, gf *globalFlags, opts uninstall.Options, query string, yes bool, selectPaths []string) (bool, error) {
+func runUninstallFlow(ctx context.Context, gf *globalFlags, opts uninstall.Options, query string, yes bool, selectPaths []string, altScreenReport bool) (bool, error) {
 	interactive := tui.IsTTY(os.Stdin) && tui.IsTTY(os.Stdout) && !gf.jsonOutput
 
 	if query == "" {
@@ -204,6 +233,12 @@ func runUninstallFlow(ctx context.Context, gf *globalFlags, opts uninstall.Optio
 			return false, lerr
 		}
 		if len(apps) == 0 {
+			if altScreenReport {
+				if err := tui.RunReportViewer("macdr 应用卸载", "未发现已安装应用。"); err != nil {
+					return false, err
+				}
+				return true, nil
+			}
 			fmt.Fprintln(os.Stdout, "未发现已安装应用。")
 			return true, nil
 		}
@@ -228,22 +263,30 @@ func runUninstallFlow(ctx context.Context, gf *globalFlags, opts uninstall.Optio
 			}
 			if gf.dryRun {
 				execRep := uninstall.ExecutePlan(ctx, opts, plan, nil)
-				ui.RenderUninstallPlan(os.Stdout, plan, opts.Purge)
-				fmt.Fprintln(os.Stdout, "  模式: 仅预览（未修改任何文件或服务）")
+				var buf bytes.Buffer
+				ui.RenderUninstallPlan(&buf, plan, opts.Purge)
+				fmt.Fprintln(&buf, "  模式: 仅预览（未修改任何文件或服务）")
 				for _, m := range execRep.Mutations {
 					if m.Category == "empty_wrapper_dir" {
-						fmt.Fprintf(os.Stdout, "  空壳目录: 将移入废纸篓: %s\n", m.Path)
+						fmt.Fprintf(&buf, "  空壳目录: 将移入废纸篓: %s\n", m.Path)
 					}
 				}
 				if execRep.BrewAction != "" {
-					fmt.Fprintf(os.Stdout, "  Brew: %s\n", execRep.BrewAction)
+					fmt.Fprintf(&buf, "  Brew: %s\n", execRep.BrewAction)
 				}
 				for _, b := range execRep.BootoutActions {
-					fmt.Fprintf(os.Stdout, "  Launchd: %s\n", b)
+					fmt.Fprintf(&buf, "  Launchd: %s\n", b)
 				}
 				for _, p := range execRep.PkgForgetActions {
-					fmt.Fprintf(os.Stdout, "  Pkgutil: %s\n", p)
+					fmt.Fprintf(&buf, "  Pkgutil: %s\n", p)
 				}
+				if altScreenReport {
+					if err := tui.RunReportViewer(fmt.Sprintf("macdr 应用卸载预览 — %s", plan.App.Name), buf.String()); err != nil {
+						return false, err
+					}
+					return true, nil
+				}
+				fmt.Fprint(os.Stdout, buf.String())
 				return true, nil
 			}
 			items := buildUninstallChecklist(plan, opts.Purge)
@@ -277,7 +320,9 @@ func runUninstallFlow(ctx context.Context, gf *globalFlags, opts uninstall.Optio
 					}
 				}
 				if len(selected) == 0 {
-					fmt.Fprintln(os.Stdout, "未选择任何项目，未删除任何文件。")
+					if !altScreenReport {
+						fmt.Fprintln(os.Stdout, "未选择任何项目，未删除任何文件。")
+					}
 					return false, nil
 				}
 				execOpts := opts
@@ -294,6 +339,14 @@ func runUninstallFlow(ctx context.Context, gf *globalFlags, opts uninstall.Optio
 					execOpts.SudoAuthenticated = true
 				}
 				execRep := uninstall.ExecutePlan(ctx, execOpts, plan, selected)
+				if altScreenReport {
+					var buf bytes.Buffer
+					ui.RenderUninstallExec(&buf, execRep)
+					if err := tui.RunReportViewer(fmt.Sprintf("macdr 应用卸载结果 — %s", plan.App.Name), buf.String()); err != nil {
+						return false, err
+					}
+					return true, nil
+				}
 				ui.RenderUninstallExec(os.Stdout, execRep)
 				return true, nil
 			}
