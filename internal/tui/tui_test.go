@@ -323,50 +323,69 @@ func TestPickerWrapsLongPathAndBundleIDWithinTerminalWidth(t *testing.T) {
 			Bytes:    389_100,
 		},
 	}
-	m := NewPickerModel(apps)
-	nm, cmd := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
-	if cmd == nil {
-		t.Fatalf("expected tea.ClearScreen command on WindowSizeMsg")
-	}
-	m = nm.(PickerModel)
-	view := m.View()
-	lines := strings.Split(view, "\n")
-	if len(lines) > 30 {
-		t.Fatalf("expected total lines <= 30, got %d", len(lines))
-	}
 
-	var pathParts, idParts []string
-	inPath, inID := false, false
-	for _, line := range lines {
-		if w := lipgloss.Width(line); w >= 100 {
-			t.Fatalf("line exceeds terminal width (<100): width=%d line=%q", w, line)
+	for _, sz := range []struct {
+		width  int
+		height int
+		split  bool
+	}{
+		{width: 100, height: 30, split: false},
+		{width: 140, height: 30, split: true},
+	} {
+		m := NewPickerModel(apps)
+		nm, cmd := m.Update(tea.WindowSizeMsg{Width: sz.width, Height: sz.height})
+		if cmd == nil {
+			t.Fatalf("%dx%d: expected tea.ClearScreen command on WindowSizeMsg", sz.width, sz.height)
 		}
-		trimmed := strings.TrimSpace(line)
-		switch {
-		case strings.HasPrefix(trimmed, "路径: "):
-			inPath, inID = true, false
-			pathParts = append(pathParts, strings.TrimPrefix(trimmed, "路径: "))
-		case strings.HasPrefix(trimmed, "标识:"):
-			inPath, inID = false, true
-			idParts = append(idParts, strings.TrimSpace(strings.TrimPrefix(trimmed, "标识:")))
-		case trimmed == "":
-			inPath, inID = false, false
-		case inPath && strings.HasPrefix(line, "                    "):
-			pathParts = append(pathParts, trimmed)
-		case inID && strings.HasPrefix(line, "                    "):
-			idParts = append(idParts, trimmed)
-		default:
-			inPath, inID = false, false
+		m = nm.(PickerModel)
+		view := m.View()
+		lines := strings.Split(view, "\n")
+		if len(lines) > sz.height {
+			t.Fatalf("%dx%d: expected total lines <= %d, got %d", sz.width, sz.height, sz.height, len(lines))
 		}
-	}
 
-	gotPath := strings.Join(pathParts, "")
-	if gotPath != longPath {
-		t.Fatalf("wrapped Path lost characters:\ngot:  %q\nwant: %q", gotPath, longPath)
-	}
-	gotID := strings.Join(idParts, "")
-	if gotID != longID {
-		t.Fatalf("wrapped ID lost characters:\ngot:  %q\nwant: %q", gotID, longID)
+		var pathParts, idParts []string
+		inPath, inID := false, false
+		for _, line := range lines {
+			if w := lipgloss.Width(line); w >= sz.width {
+				t.Fatalf("%dx%d: line exceeds terminal width (<%d): width=%d line=%q", sz.width, sz.height, sz.width, w, line)
+			}
+			paneLine := line
+			if sz.split {
+				if idx := strings.Index(line, " │ "); idx >= 0 {
+					paneLine = line[idx+len(" │ "):]
+				} else {
+					inPath, inID = false, false
+					continue
+				}
+			}
+			trimmed := strings.TrimSpace(paneLine)
+			switch {
+			case strings.HasPrefix(trimmed, "路径: "):
+				inPath, inID = true, false
+				pathParts = append(pathParts, strings.TrimPrefix(trimmed, "路径: "))
+			case strings.HasPrefix(trimmed, "标识: "):
+				inPath, inID = false, true
+				idParts = append(idParts, strings.TrimPrefix(trimmed, "标识: "))
+			case trimmed == "":
+				inPath, inID = false, false
+			case inPath && strings.HasPrefix(paneLine, "        "):
+				pathParts = append(pathParts, trimmed)
+			case inID && strings.HasPrefix(paneLine, "        "):
+				idParts = append(idParts, trimmed)
+			default:
+				inPath, inID = false, false
+			}
+		}
+
+		gotPath := strings.Join(pathParts, "")
+		if gotPath != longPath {
+			t.Fatalf("%dx%d: wrapped Path lost characters:\ngot:  %q\nwant: %q", sz.width, sz.height, gotPath, longPath)
+		}
+		gotID := strings.Join(idParts, "")
+		if gotID != longID {
+			t.Fatalf("%dx%d: wrapped ID lost characters:\ngot:  %q\nwant: %q", sz.width, sz.height, gotID, longID)
+		}
 	}
 }
 
@@ -1283,5 +1302,230 @@ func TestReportModelScrollReturnConfirmAndQuitConfirm(t *testing.T) {
 	mq = nm.(ReportModel)
 	if cmd == nil || !mq.Interrupted || !mq.Done {
 		t.Fatalf("ctrl+c then enter should interrupt")
+	}
+}
+
+func TestPickerAndChecklistZeroLayoutShiftOnCursorMove(t *testing.T) {
+	findRow := func(lines []string, needle string, split bool) int {
+		for i, line := range lines {
+			left := line
+			if split {
+				if idx := strings.Index(line, " │ "); idx >= 0 {
+					left = line[:idx]
+				} else {
+					continue
+				}
+			} else if strings.HasPrefix(strings.TrimSpace(line), "─── ") {
+				break
+			}
+			if strings.Contains(left, needle) {
+				return i
+			}
+		}
+		return -1
+	}
+
+	apps := []macos.AppBundle{
+		{Name: "AppA", BundleID: "com.example.a", Path: "/Applications/AppA.app", Bytes: 4000},
+		{Name: "AppB", BundleID: "com.example.b", Path: "/Applications/AppB.app", Bytes: 3000},
+		{Name: "AppC", BundleID: "com.example.c", Path: "/Applications/AppC.app", Bytes: 2000},
+		{Name: "AppD", BundleID: "com.example.d", Path: "/Applications/AppD.app", Bytes: 1000},
+	}
+	for _, sz := range []struct {
+		width, height int
+		split         bool
+	}{
+		{94, 26, false},
+		{140, 30, true},
+	} {
+		pm := NewPickerModel(apps)
+		nm, _ := pm.Update(tea.WindowSizeMsg{Width: sz.width, Height: sz.height})
+		pm = nm.(PickerModel)
+		v0 := pm.View()
+		if sz.split && !strings.Contains(v0, " │ ") {
+			t.Fatalf("picker %dx%d expected side-by-side separator │", sz.width, sz.height)
+		}
+		if !sz.split && !strings.Contains(v0, "─── 当前应用详情 ") {
+			t.Fatalf("picker %dx%d expected bottom detail divider", sz.width, sz.height)
+		}
+		lines0 := strings.Split(v0, "\n")
+		baseA := findRow(lines0, "AppA", sz.split)
+		baseB := findRow(lines0, "AppB", sz.split)
+		baseC := findRow(lines0, "AppC", sz.split)
+		if baseA < 0 || baseB != baseA+1 || baseC != baseA+2 {
+			t.Fatalf("picker %dx%d rows not contiguous single-line: A=%d B=%d C=%d", sz.width, sz.height, baseA, baseB, baseC)
+		}
+		for step := 1; step <= 2; step++ {
+			nm, _ = pm.Update(key("down"))
+			pm = nm.(PickerModel)
+			v := pm.View()
+			lines := strings.Split(v, "\n")
+			for _, line := range lines {
+				if w := lipgloss.Width(line); w >= sz.width {
+					t.Fatalf("picker %dx%d line too wide (%d): %q", sz.width, sz.height, w, line)
+				}
+			}
+			if findRow(lines, "AppA", sz.split) != baseA ||
+				findRow(lines, "AppB", sz.split) != baseB ||
+				findRow(lines, "AppC", sz.split) != baseC {
+				t.Fatalf("picker %dx%d row shifted on cursor=%d", sz.width, sz.height, pm.Cursor)
+			}
+			if !strings.Contains(v, apps[step].BundleID) {
+				t.Fatalf("picker %dx%d detail pane missing %s on cursor=%d", sz.width, sz.height, apps[step].BundleID, pm.Cursor)
+			}
+		}
+	}
+
+	items := []ChecklistItem{
+		{ID: "1", Label: "ItemOne.app", Detail: "app bundle detail one", Badge: "TRASH", Bytes: 4000, Selected: true},
+		{ID: "2", Label: "SharedLib", Badge: "PROTECTED", Bytes: 3000, Locked: true, LockReason: "Logic Pro installed"},
+		{ID: "3", Label: "ItemThree.plist", Detail: "preferences detail three", Badge: "DIRECT", Bytes: 2000},
+		{ID: "4", Label: "ItemFour.cache", Detail: "cache detail four", Badge: "DIRECT", Bytes: 1000},
+	}
+	for _, sz := range []struct {
+		width, height int
+		split         bool
+	}{
+		{94, 26, false},
+		{140, 30, true},
+	} {
+		cm := NewChecklistModel("清单标题", "副标题", items)
+		nm, _ := cm.Update(tea.WindowSizeMsg{Width: sz.width, Height: sz.height})
+		cm = nm.(ChecklistModel)
+		v0 := cm.View()
+		if sz.split && !strings.Contains(v0, " │ ") {
+			t.Fatalf("checklist %dx%d expected side-by-side separator │", sz.width, sz.height)
+		}
+		if !sz.split && !strings.Contains(v0, "─── 当前项详情 ") {
+			t.Fatalf("checklist %dx%d expected bottom detail divider", sz.width, sz.height)
+		}
+		lines0 := strings.Split(v0, "\n")
+		base1 := findRow(lines0, "ItemOne.app", sz.split)
+		base2 := findRow(lines0, "SharedLib", sz.split)
+		base3 := findRow(lines0, "ItemThree.plist", sz.split)
+		if base1 < 0 || base2 != base1+1 || base3 != base1+2 {
+			t.Fatalf("checklist %dx%d rows not contiguous single-line: 1=%d 2=%d 3=%d", sz.width, sz.height, base1, base2, base3)
+		}
+		wantDetail := []string{"app bundle detail one", "Logic Pro installed", "preferences detail three"}
+		for step := 1; step <= 2; step++ {
+			nm, _ = cm.Update(key("down"))
+			cm = nm.(ChecklistModel)
+			v := cm.View()
+			lines := strings.Split(v, "\n")
+			for _, line := range lines {
+				if w := lipgloss.Width(line); w >= sz.width {
+					t.Fatalf("checklist %dx%d line too wide (%d): %q", sz.width, sz.height, w, line)
+				}
+			}
+			if findRow(lines, "ItemOne.app", sz.split) != base1 ||
+				findRow(lines, "SharedLib", sz.split) != base2 ||
+				findRow(lines, "ItemThree.plist", sz.split) != base3 {
+				t.Fatalf("checklist %dx%d row shifted on cursor=%d", sz.width, sz.height, cm.Cursor)
+			}
+			if !strings.Contains(v, wantDetail[step]) {
+				t.Fatalf("checklist %dx%d detail pane missing %q on cursor=%d", sz.width, sz.height, wantDetail[step], cm.Cursor)
+			}
+		}
+	}
+}
+
+func TestSideBySideDetailAlignsWithCursorAndClampsAtBottom(t *testing.T) {
+	splitLines := func(view string) []struct{ left, right string } {
+		var out []struct{ left, right string }
+		for _, line := range strings.Split(view, "\n") {
+			if idx := strings.Index(line, " │ "); idx >= 0 {
+				out = append(out, struct{ left, right string }{
+					left:  line[:idx],
+					right: line[idx+len(" │ "):],
+				})
+			}
+		}
+		return out
+	}
+
+	// Picker: 12 apps on 140x30 (all 12 visible).
+	apps := make([]macos.AppBundle, 12)
+	for i := range apps {
+		name := fmt.Sprintf("App%02d", i)
+		apps[i] = macos.AppBundle{
+			Name:     name,
+			BundleID: fmt.Sprintf("com.example.app%02d", i),
+			Path:     fmt.Sprintf("/Applications/%s.app", name),
+			Bytes:    uint64((12 - i) * 1000),
+		}
+	}
+	pm := NewPickerModel(apps)
+	nm, _ := pm.Update(tea.WindowSizeMsg{Width: 140, Height: 30})
+	pm = nm.(PickerModel)
+	for i := 0; i < 5; i++ {
+		nm, _ = pm.Update(key("down"))
+		pm = nm.(PickerModel)
+	}
+	rows := splitLines(pm.View())
+	if len(rows) != 12 {
+		t.Fatalf("expected 12 side-by-side rows in picker, got %d", len(rows))
+	}
+	if !strings.Contains(rows[5].left, "App05") || !strings.Contains(rows[5].right, "名称: App05") {
+		t.Fatalf("expected right detail aligned on cursor row 5, got left=%q right=%q", rows[5].left, rows[5].right)
+	}
+	for i := 0; i < 6; i++ {
+		nm, _ = pm.Update(key("down"))
+		pm = nm.(PickerModel)
+	}
+	rows = splitLines(pm.View())
+	if len(rows) != 12 {
+		t.Fatalf("expected picker rows to stay 12 at bottom, got %d", len(rows))
+	}
+	lastRight := -1
+	for i, r := range rows {
+		if strings.TrimSpace(r.right) != "" {
+			lastRight = i
+		}
+	}
+	if lastRight != 11 || !strings.Contains(rows[11].right, "com.example.app11") {
+		t.Fatalf("expected picker detail clamped to bottom row 11, lastRight=%d row11=%q", lastRight, rows[11].right)
+	}
+
+	// Checklist: 12 items on 140x30.
+	items := make([]ChecklistItem, 12)
+	for i := range items {
+		items[i] = ChecklistItem{
+			ID:     fmt.Sprintf("%d", i),
+			Label:  fmt.Sprintf("Item%02d", i),
+			Detail: fmt.Sprintf("detail-%02d", i),
+			Badge:  "TRASH",
+			Bytes:  uint64((12 - i) * 1000),
+		}
+	}
+	cm := NewChecklistModel("标题", "副标题", items)
+	nm, _ = cm.Update(tea.WindowSizeMsg{Width: 140, Height: 30})
+	cm = nm.(ChecklistModel)
+	for i := 0; i < 6; i++ {
+		nm, _ = cm.Update(key("down"))
+		cm = nm.(ChecklistModel)
+	}
+	crows := splitLines(cm.View())
+	if len(crows) != 12 {
+		t.Fatalf("expected 12 side-by-side rows in checklist, got %d", len(crows))
+	}
+	if !strings.Contains(crows[6].left, "Item06") || !strings.Contains(crows[6].right, "路径: Item06") {
+		t.Fatalf("expected checklist detail aligned on cursor row 6, got left=%q right=%q", crows[6].left, crows[6].right)
+	}
+	for i := 0; i < 5; i++ {
+		nm, _ = cm.Update(key("down"))
+		cm = nm.(ChecklistModel)
+	}
+	crows = splitLines(cm.View())
+	if len(crows) != 12 {
+		t.Fatalf("expected checklist rows to stay 12 at bottom, got %d", len(crows))
+	}
+	lastRight = -1
+	for i, r := range crows {
+		if strings.TrimSpace(r.right) != "" {
+			lastRight = i
+		}
+	}
+	if lastRight != 11 || !strings.Contains(crows[11].right, "detail-11") {
+		t.Fatalf("expected checklist detail clamped to bottom row 11, lastRight=%d row11=%q", lastRight, crows[11].right)
 	}
 }
