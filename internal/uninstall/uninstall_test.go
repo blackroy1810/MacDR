@@ -1365,3 +1365,172 @@ func TestScanOrphansInputMethodsBaselineAndVendorPrefix(t *testing.T) {
 		}
 	}
 }
+
+func TestExecutePlanWithSudoAuthenticated(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("must run as non-root to test SudoAuthenticated delegation")
+	}
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	appDir := filepath.Join(tmp, "Applications")
+	sysLib := filepath.Join(tmp, "SysLib")
+	appPath := makeApp(t, appDir, "PrivApp.app")
+	daemonPlist := filepath.Join(sysLib, "LaunchDaemons", "com.example.priv.daemon.plist")
+	writeFile(t, daemonPlist, 64)
+
+	plan := Plan{
+		App: macos.AppBundle{
+			Name:     "PrivApp",
+			BundleID: "com.example.priv",
+			Path:     appPath,
+		},
+		PkgReceipts: []string{"com.example.priv.pkg"},
+		Artifacts: []Artifact{
+			{
+				Path:         appPath,
+				Kind:         "app",
+				Domain:       "system",
+				Mode:         safety.ModeTrash,
+				Selected:     true,
+				RequiresSudo: true,
+			},
+			{
+				Path:         daemonPlist,
+				Kind:         "launch_daemon",
+				Domain:       "system",
+				Mode:         safety.ModeTrash,
+				Selected:     true,
+				RequiresSudo: true,
+			},
+		},
+	}
+
+	var sudoCalls [][]string
+	var runnerCalls []string
+	runner := &fakeRunner{
+		fn: func(name string, args ...string) (macos.CmdResult, error) {
+			runnerCalls = append(runnerCalls, name+" "+strings.Join(args, " "))
+			return macos.CmdResult{}, nil
+		},
+	}
+	baseOpts := Options{
+		HomeDir:          home,
+		AppDirs:          []string{appDir},
+		SystemAppDirs:    []string{filepath.Join(tmp, "SysApps")},
+		SystemLibraryDir: sysLib,
+		Config:           config.DefaultConfig(),
+		Runner:           runner,
+		Gate: &safety.Gate{
+			HomeDir:  home,
+			TrashDir: filepath.Join(home, ".Trash"),
+			Now:      time.Now,
+			SudoRunner: func(args ...string) error {
+				cp := make([]string, len(args))
+				copy(cp, args)
+				sudoCalls = append(sudoCalls, cp)
+				return nil
+			},
+		},
+	}
+
+	needed := SelectionNeedsSudo(baseOpts, plan, nil)
+	if len(needed) != 3 {
+		t.Fatalf("expected 3 sudo items (app, daemon, pkgutil), got %+v", needed)
+	}
+
+	// Without SudoAuthenticated: privileged items skipped and pkgutil is withheld (app not removed).
+	unauthed := ExecutePlan(context.Background(), baseOpts, plan, nil)
+	if len(sudoCalls) != 0 || len(runnerCalls) != 0 {
+		t.Fatalf("expected zero sudo/runner calls when unauthenticated: sudo=%v runner=%v", sudoCalls, runnerCalls)
+	}
+	if len(unauthed.PkgForgetActions) != 0 {
+		t.Fatalf("expected no pkgutil action when privileged app was skipped, got %+v", unauthed.PkgForgetActions)
+	}
+	if len(unauthed.Warnings) == 0 || !strings.Contains(unauthed.Warnings[0], "requires sudo") {
+		t.Fatalf("expected sudo warning when unauthenticated, got %+v", unauthed.Warnings)
+	}
+
+	// With SudoAuthenticated: Gate uses SudoRunner for app + daemon, runner executes sudo -n bootout & pkgutil.
+	authedOpts := baseOpts
+	authedOpts.SudoAuthenticated = true
+	authed := ExecutePlan(context.Background(), authedOpts, plan, nil)
+	if len(sudoCalls) != 2 {
+		t.Fatalf("expected 2 Gate sudo calls (app + daemon), got %v", sudoCalls)
+	}
+	for _, call := range sudoCalls {
+		if len(call) < 4 || call[0] != "/bin/mv" || call[1] != "--" {
+			t.Fatalf("expected /bin/mv -- <src> <dst>, got %v", call)
+		}
+	}
+	wantBootout := "sudo -n launchctl bootout system " + daemonPlist
+	wantPkg := "sudo -n pkgutil --forget com.example.priv.pkg"
+	gotBootout, gotPkg := false, false
+	for _, rc := range runnerCalls {
+		if rc == wantBootout {
+			gotBootout = true
+		}
+		if rc == wantPkg {
+			gotPkg = true
+		}
+	}
+	if !gotBootout || !gotPkg {
+		t.Fatalf("expected runner calls %q and %q, got %v", wantBootout, wantPkg, runnerCalls)
+	}
+	if len(authed.PkgForgetActions) != 1 || !strings.HasPrefix(authed.PkgForgetActions[0], "forgot: ") {
+		t.Fatalf("expected forgot pkgutil action when authenticated, got %+v", authed.PkgForgetActions)
+	}
+}
+
+func TestPlanAppDetectsNonWritableParentRequiresSudo(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("must run as non-root to test read-only parent detection")
+	}
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	appDir := filepath.Join(tmp, "Applications")
+	roParent := filepath.Join(appDir, "ReadOnlyDir")
+	roApp := makeApp(t, roParent, "LockedApp.app")
+	if err := os.Chmod(roParent, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(roParent, 0o755) }()
+
+	writableApp := makeApp(t, appDir, "WritableApp.app")
+
+	opts := Options{
+		HomeDir:          home,
+		AppDirs:          []string{appDir},
+		SystemAppDirs:    []string{filepath.Join(tmp, "SysApps")},
+		SystemLibraryDir: filepath.Join(tmp, "SysLib"),
+		Config:           config.DefaultConfig(),
+		Runner:           &fakeRunner{},
+	}
+
+	lockedPlan, err := PlanApp(context.Background(), opts, roApp)
+	if err != nil {
+		t.Fatalf("PlanApp locked failed: %v", err)
+	}
+	var lockedArt *Artifact
+	for i := range lockedPlan.Artifacts {
+		if lockedPlan.Artifacts[i].Kind == "app" {
+			lockedArt = &lockedPlan.Artifacts[i]
+			break
+		}
+	}
+	if lockedArt == nil || !lockedArt.RequiresSudo {
+		t.Fatalf("expected LockedApp.app artifact RequiresSudo=true, got %+v", lockedArt)
+	}
+	if needed := SelectionNeedsSudo(opts, lockedPlan, nil); len(needed) == 0 || needed[0] != roApp {
+		t.Fatalf("expected SelectionNeedsSudo to include %s, got %+v", roApp, needed)
+	}
+
+	writablePlan, err := PlanApp(context.Background(), opts, writableApp)
+	if err != nil {
+		t.Fatalf("PlanApp writable failed: %v", err)
+	}
+	for _, art := range writablePlan.Artifacts {
+		if art.Kind == "app" && art.RequiresSudo {
+			t.Fatalf("expected WritableApp.app artifact RequiresSudo=false, got %+v", art)
+		}
+	}
+}

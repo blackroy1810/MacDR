@@ -13,20 +13,21 @@ import (
 
 // Options configures app discovery, 5-signal planning, execution, and orphan scanning.
 type Options struct {
-	DryRun           bool
-	Purge            bool
-	HomeDir          string
-	AppDirs          []string
-	SystemAppDirs    []string
-	InputMethodDirs  []string
-	BinDirs          []string
-	SystemLibraryDir string
-	Config           config.Config
-	Runner           macos.Runner
-	Gate             *safety.Gate
-	ProcessChecker   safety.ProcessChecker
-	QuitWaitTimeout  time.Duration
-	QuitPollInterval time.Duration
+	DryRun            bool
+	Purge             bool
+	SudoAuthenticated bool
+	HomeDir           string
+	AppDirs           []string
+	SystemAppDirs     []string
+	InputMethodDirs   []string
+	BinDirs           []string
+	SystemLibraryDir  string
+	Config            config.Config
+	Runner            macos.Runner
+	Gate              *safety.Gate
+	ProcessChecker    safety.ProcessChecker
+	QuitWaitTimeout   time.Duration
+	QuitPollInterval  time.Duration
 }
 
 func (o *Options) withDefaults() Options {
@@ -106,6 +107,7 @@ func (o Options) makeGate(dryRun bool, extraBlocked []string) safety.Gate {
 		}
 	}
 	gate.DryRun = gate.DryRun || dryRun
+	gate.AllowSudo = gate.AllowSudo || o.SudoAuthenticated
 	if len(extraBlocked) > 0 {
 		merged := make([]string, 0, len(gate.ExtraBlockedPrefixes)+len(extraBlocked))
 		merged = append(merged, gate.ExtraBlockedPrefixes...)

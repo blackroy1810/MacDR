@@ -251,35 +251,55 @@ func runUninstallFlow(ctx context.Context, gf *globalFlags, opts uninstall.Optio
 			if opts.Purge {
 				subtitle = "彻底删除模式：所选项将被永久删除且无法恢复！"
 			}
-			updated, confirmed, err := tui.RunChecklist(
-				fmt.Sprintf("macdr 应用卸载 — %s", plan.App.Name),
-				subtitle,
-				items,
-			)
-			if err != nil {
-				if errors.Is(err, tui.ErrReturnToMenu) {
-					// q or Esc jumps straight back to the main menu, skipping App Picker.
+			backToPicker := false
+			for {
+				updated, confirmed, err := tui.RunChecklist(
+					fmt.Sprintf("macdr 应用卸载 — %s", plan.App.Name),
+					subtitle,
+					items,
+				)
+				if err != nil {
+					if errors.Is(err, tui.ErrReturnToMenu) {
+						// q or Esc jumps straight back to the main menu, skipping App Picker.
+						return false, nil
+					}
+					return false, err
+				}
+				if !confirmed {
+					// ← / Backspace / h returns one level up to App Picker.
+					backToPicker = true
+					break
+				}
+				selected := make(map[string]bool)
+				for _, it := range updated {
+					if it.Selected && !it.Locked {
+						selected[it.ID] = true
+					}
+				}
+				if len(selected) == 0 {
+					fmt.Fprintln(os.Stdout, "未选择任何项目，未删除任何文件。")
 					return false, nil
 				}
-				return false, err
+				execOpts := opts
+				if sudoItems := uninstall.SelectionNeedsSudo(opts, plan, selected); len(sudoItems) > 0 && os.Geteuid() != 0 {
+					authed, serr := ensureSudoAuth(ctx, gf, fmt.Sprintf("macdr 应用卸载 — %s 需要管理员权限", plan.App.Name), sudoItems)
+					if errors.Is(serr, tui.ErrInterrupted) {
+						return false, tui.ErrInterrupted
+					}
+					if !authed {
+						// Preserve checked selections and return to checklist without mutating files.
+						items = updated
+						continue
+					}
+					execOpts.SudoAuthenticated = true
+				}
+				execRep := uninstall.ExecutePlan(ctx, execOpts, plan, selected)
+				ui.RenderUninstallExec(os.Stdout, execRep)
+				return true, nil
 			}
-			if !confirmed {
-				// ← / Backspace / h returns one level up to App Picker.
+			if backToPicker {
 				continue
 			}
-			selected := make(map[string]bool)
-			for _, it := range updated {
-				if it.Selected && !it.Locked {
-					selected[it.ID] = true
-				}
-			}
-			if len(selected) == 0 {
-				fmt.Fprintln(os.Stdout, "未选择任何项目，未删除任何文件。")
-				return false, nil
-			}
-			execRep := uninstall.ExecutePlan(ctx, opts, plan, selected)
-			ui.RenderUninstallExec(os.Stdout, execRep)
-			return true, nil
 		}
 	}
 
@@ -367,13 +387,41 @@ func runUninstallFlow(ctx context.Context, gf *globalFlags, opts uninstall.Optio
 				return false, nil
 			}
 		}
-		execRep := uninstall.ExecutePlan(ctx, opts, plan, explicitSelected)
+		execOpts := opts
+		if interactive {
+			if sudoItems := uninstall.SelectionNeedsSudo(opts, plan, explicitSelected); len(sudoItems) > 0 && os.Geteuid() != 0 {
+				authed, serr := ensureSudoAuth(ctx, gf, fmt.Sprintf("macdr 应用卸载 — %s 需要管理员权限", plan.App.Name), sudoItems)
+				if errors.Is(serr, tui.ErrInterrupted) {
+					return false, tui.ErrInterrupted
+				}
+				if !authed {
+					fmt.Fprintln(os.Stdout, "已取消，未删除任何文件。")
+					return false, nil
+				}
+				execOpts.SudoAuthenticated = true
+			}
+		}
+		execRep := uninstall.ExecutePlan(ctx, execOpts, plan, explicitSelected)
 		ui.RenderUninstallExec(os.Stdout, execRep)
 		return true, nil
 	}
 
 	if yes {
-		execRep := uninstall.ExecutePlan(ctx, opts, plan, nil)
+		execOpts := opts
+		if interactive {
+			if sudoItems := uninstall.SelectionNeedsSudo(opts, plan, nil); len(sudoItems) > 0 && os.Geteuid() != 0 {
+				authed, serr := ensureSudoAuth(ctx, gf, fmt.Sprintf("macdr 应用卸载 — %s 需要管理员权限", plan.App.Name), sudoItems)
+				if errors.Is(serr, tui.ErrInterrupted) {
+					return false, tui.ErrInterrupted
+				}
+				if !authed {
+					fmt.Fprintln(os.Stdout, "已取消，未删除任何文件。")
+					return false, nil
+				}
+				execOpts.SudoAuthenticated = true
+			}
+		}
+		execRep := uninstall.ExecutePlan(ctx, execOpts, plan, nil)
 		ui.RenderUninstallExec(os.Stdout, execRep)
 		return true, nil
 	}
@@ -384,34 +432,48 @@ func runUninstallFlow(ctx context.Context, gf *globalFlags, opts uninstall.Optio
 		if opts.Purge {
 			subtitle = "彻底删除模式：所选项将被永久删除且无法恢复！"
 		}
-		updated, confirmed, err := tui.RunChecklist(
-			fmt.Sprintf("macdr 应用卸载 — %s", plan.App.Name),
-			subtitle,
-			items,
-		)
-		if err != nil {
-			if errors.Is(err, tui.ErrReturnToMenu) {
+		for {
+			updated, confirmed, err := tui.RunChecklist(
+				fmt.Sprintf("macdr 应用卸载 — %s", plan.App.Name),
+				subtitle,
+				items,
+			)
+			if err != nil {
+				if errors.Is(err, tui.ErrReturnToMenu) {
+					return false, nil
+				}
+				return false, err
+			}
+			if !confirmed {
+				fmt.Fprintln(os.Stdout, "已取消，未删除任何文件。")
 				return false, nil
 			}
-			return false, err
-		}
-		if !confirmed {
-			fmt.Fprintln(os.Stdout, "已取消，未删除任何文件。")
-			return false, nil
-		}
-		selected := make(map[string]bool)
-		for _, it := range updated {
-			if it.Selected && !it.Locked {
-				selected[it.ID] = true
+			selected := make(map[string]bool)
+			for _, it := range updated {
+				if it.Selected && !it.Locked {
+					selected[it.ID] = true
+				}
 			}
+			if len(selected) == 0 {
+				fmt.Fprintln(os.Stdout, "未选择任何项目，未删除任何文件。")
+				return false, nil
+			}
+			execOpts := opts
+			if sudoItems := uninstall.SelectionNeedsSudo(opts, plan, selected); len(sudoItems) > 0 && os.Geteuid() != 0 {
+				authed, serr := ensureSudoAuth(ctx, gf, fmt.Sprintf("macdr 应用卸载 — %s 需要管理员权限", plan.App.Name), sudoItems)
+				if errors.Is(serr, tui.ErrInterrupted) {
+					return false, tui.ErrInterrupted
+				}
+				if !authed {
+					items = updated
+					continue
+				}
+				execOpts.SudoAuthenticated = true
+			}
+			execRep := uninstall.ExecutePlan(ctx, execOpts, plan, selected)
+			ui.RenderUninstallExec(os.Stdout, execRep)
+			return true, nil
 		}
-		if len(selected) == 0 {
-			fmt.Fprintln(os.Stdout, "未选择任何项目，未删除任何文件。")
-			return false, nil
-		}
-		execRep := uninstall.ExecutePlan(ctx, opts, plan, selected)
-		ui.RenderUninstallExec(os.Stdout, execRep)
-		return true, nil
 	}
 
 	// Non-TTY live prompt fallback.

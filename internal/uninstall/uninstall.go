@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"macdr/internal/macos"
@@ -164,12 +165,13 @@ func PlanApp(ctx context.Context, opts Options, query string) (Plan, error) {
 		appReason = fmt.Sprintf("managed by brew cask %s", plan.BrewCaskToken)
 	}
 	addArtifact(Artifact{
-		Path:     target.Path,
-		Kind:     "app",
-		Domain:   appDomain(target.Path, o.HomeDir),
-		Mode:     safety.ModeTrash,
-		Selected: true,
-		Reason:   appReason,
+		Path:         target.Path,
+		Kind:         "app",
+		Domain:       appDomain(target.Path, o.HomeDir),
+		Mode:         safety.ModeTrash,
+		Selected:     true,
+		RequiresSudo: appRequiresSudo(target.Path),
+		Reason:       appReason,
 	})
 
 	matchNames := candidateAppNames(target)
@@ -456,6 +458,54 @@ func PlanApp(ctx context.Context, opts Options, query string) (Plan, error) {
 	return plan, nil
 }
 
+// SelectionNeedsSudo returns a deduplicated description list of selected
+// uninstall actions that require administrator (sudo) privileges.
+func SelectionNeedsSudo(opts Options, plan Plan, selectedPaths map[string]bool) []string {
+	o := opts.withDefaults()
+	isSelected := func(art Artifact) bool {
+		if selectedPaths != nil {
+			return selectedPaths[art.Path]
+		}
+		return art.Selected
+	}
+	seen := make(map[string]bool)
+	var out []string
+	add := func(label string) {
+		if label == "" || seen[label] {
+			return
+		}
+		seen[label] = true
+		out = append(out, label)
+	}
+
+	appSelected := false
+	for _, art := range plan.Artifacts {
+		if !isSelected(art) {
+			continue
+		}
+		if art.Kind == "app" {
+			appSelected = true
+		}
+		if art.RequiresSudo {
+			add(art.Path)
+		}
+	}
+	if appSelected {
+		ownerTokens := buildOwnerTokens(plan.App)
+		wrapperDir := findEmptyAppWrapperDir(plan.App.Path, o.HomeDir, o.AppDirs, filepath.Clean(plan.App.Path))
+		if wrapperDir != "" && o.HomeDir != "" && !isSubpath(wrapperDir, o.HomeDir) && !matchesWrapperOwner(wrapperDir, ownerTokens) {
+			wrapperDir = ""
+		}
+		if wrapperDir != "" && requiresSudo(wrapperDir, o.HomeDir) {
+			add(wrapperDir)
+		}
+		for _, pkgID := range plan.PkgReceipts {
+			add(fmt.Sprintf("pkgutil --forget %s", pkgID))
+		}
+	}
+	return out
+}
+
 // ExecutePlan executes (or previews when DryRun=true) the selected artifacts in a Plan.
 func ExecutePlan(ctx context.Context, opts Options, plan Plan, selectedPaths map[string]bool) ExecReport {
 	o := opts.withDefaults()
@@ -516,9 +566,34 @@ func ExecutePlan(ctx context.Context, opts Options, plan Plan, selectedPaths map
 		return rep
 	}
 
-	// 2. Bootout selected user LaunchAgents before removing their plists.
+	// 2. Bootout selected LaunchAgents / LaunchDaemons before removing their plists.
+	hasRoot := os.Geteuid() == 0 || o.SudoAuthenticated
 	for _, art := range plan.Artifacts {
-		if !isSelected(art) || art.Kind != "launch_agent" || art.RequiresSudo {
+		if !isSelected(art) {
+			continue
+		}
+		if art.Kind != "launch_agent" && art.Kind != "launch_daemon" {
+			continue
+		}
+		if art.RequiresSudo {
+			if effectiveDryRun {
+				rep.BootoutActions = append(rep.BootoutActions, fmt.Sprintf("dry_run: sudo launchctl bootout system %s", art.Path))
+				continue
+			}
+			if !hasRoot {
+				continue
+			}
+			var err error
+			if os.Geteuid() == 0 {
+				_, err = o.Runner.Run(ctx, "launchctl", "bootout", "system", art.Path)
+			} else {
+				_, err = o.Runner.Run(ctx, "sudo", "-n", "launchctl", "bootout", "system", art.Path)
+			}
+			if err != nil {
+				rep.BootoutActions = append(rep.BootoutActions, fmt.Sprintf("warn: launchctl bootout system %s (%v)", art.Path, err))
+			} else {
+				rep.BootoutActions = append(rep.BootoutActions, fmt.Sprintf("bootout: system %s", art.Path))
+			}
 			continue
 		}
 		domain := macos.FormatLaunchctlDomain()
@@ -603,7 +678,7 @@ func ExecutePlan(ctx context.Context, opts Options, plan Plan, selectedPaths map
 			})
 			continue
 		}
-		if art.RequiresSudo && !effectiveDryRun && os.Geteuid() != 0 {
+		if art.RequiresSudo && !effectiveDryRun && !hasRoot {
 			rep.Warnings = append(rep.Warnings, fmt.Sprintf("skipped privileged item (requires sudo): %s", art.Path))
 			rep.Mutations = append(rep.Mutations, safety.MutationResult{
 				Path:     art.Path,
@@ -618,11 +693,12 @@ func ExecutePlan(ctx context.Context, opts Options, plan Plan, selectedPaths map
 		}
 
 		res := gate.Execute(safety.MutationItem{
-			Path:        art.Path,
-			Mode:        mode,
-			Category:    art.Kind,
-			Reason:      art.Reason,
-			OwnerTokens: ownerTokens,
+			Path:         art.Path,
+			Mode:         mode,
+			Category:     art.Kind,
+			Reason:       art.Reason,
+			OwnerTokens:  ownerTokens,
+			RequiresSudo: art.RequiresSudo,
 		})
 		rep.Mutations = append(rep.Mutations, res)
 		if res.Status == safety.ActionDeleted || res.Status == safety.ActionTrashed || res.Status == safety.ActionDryRun {
@@ -644,7 +720,8 @@ func ExecutePlan(ctx context.Context, opts Options, plan Plan, selectedPaths map
 			wrapperDir = ""
 		}
 		if wrapperDir != "" {
-			if requiresSudo(wrapperDir, o.HomeDir) && !effectiveDryRun && os.Geteuid() != 0 {
+			wrapperNeedsSudo := requiresSudo(wrapperDir, o.HomeDir)
+			if wrapperNeedsSudo && !effectiveDryRun && !hasRoot {
 				rep.Warnings = append(rep.Warnings, fmt.Sprintf("skipped privileged item (requires sudo): %s", wrapperDir))
 				rep.Mutations = append(rep.Mutations, safety.MutationResult{
 					Path:     wrapperDir,
@@ -656,11 +733,12 @@ func ExecutePlan(ctx context.Context, opts Options, plan Plan, selectedPaths map
 				})
 			} else {
 				res := gate.Execute(safety.MutationItem{
-					Path:        wrapperDir,
-					Mode:        safety.ModeTrash,
-					Category:    "empty_wrapper_dir",
-					Reason:      "empty app wrapper directory",
-					OwnerTokens: ownerTokens,
+					Path:         wrapperDir,
+					Mode:         safety.ModeTrash,
+					Category:     "empty_wrapper_dir",
+					Reason:       "empty app wrapper directory",
+					OwnerTokens:  ownerTokens,
+					RequiresSudo: wrapperNeedsSudo,
 				})
 				rep.Mutations = append(rep.Mutations, res)
 				if res.Status == safety.ActionDeleted || res.Status == safety.ActionTrashed || res.Status == safety.ActionDryRun {
@@ -677,6 +755,12 @@ func ExecutePlan(ctx context.Context, opts Options, plan Plan, selectedPaths map
 				rep.PkgForgetActions = append(rep.PkgForgetActions, fmt.Sprintf("dry_run: sudo pkgutil --forget %s", pkgID))
 			} else if os.Geteuid() == 0 {
 				if _, err := o.Runner.Run(ctx, "pkgutil", "--forget", pkgID); err != nil {
+					rep.PkgForgetActions = append(rep.PkgForgetActions, fmt.Sprintf("error: pkgutil --forget %s (%v)", pkgID, err))
+				} else {
+					rep.PkgForgetActions = append(rep.PkgForgetActions, fmt.Sprintf("forgot: %s", pkgID))
+				}
+			} else if o.SudoAuthenticated {
+				if _, err := o.Runner.Run(ctx, "sudo", "-n", "pkgutil", "--forget", pkgID); err != nil {
 					rep.PkgForgetActions = append(rep.PkgForgetActions, fmt.Sprintf("error: pkgutil --forget %s (%v)", pkgID, err))
 				} else {
 					rep.PkgForgetActions = append(rep.PkgForgetActions, fmt.Sprintf("forgot: %s", pkgID))
@@ -1080,6 +1164,23 @@ func requiresSudo(path, home string) bool {
 		return false
 	}
 	return true
+}
+
+func appRequiresSudo(appPath string) bool {
+	if os.Geteuid() == 0 {
+		return false
+	}
+	clean := filepath.Clean(appPath)
+	if fi, err := os.Lstat(clean); err == nil {
+		if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Uid == 0 {
+			return true
+		}
+	}
+	parent := filepath.Dir(clean)
+	if syscall.Access(parent, 0x2) != nil {
+		return true
+	}
+	return false
 }
 
 func buildIgnoreSet(names []string) map[string]bool {

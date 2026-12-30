@@ -2,12 +2,14 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"strings"
 
+	"macdr/internal/macos"
 	"macdr/internal/tui"
 )
 
@@ -17,6 +19,24 @@ func isTerminal(f *os.File) bool {
 
 func shouldShowLoading(gf *globalFlags) bool {
 	return !gf.jsonOutput && tui.IsTTY(os.Stdin) && tui.IsTTY(os.Stdout)
+}
+
+// ensureSudoAuth checks for root or a cached sudo ticket, and otherwise prompts
+// for the administrator password inside the app on interactive live TTY runs.
+// In dry-run, JSON, or non-TTY modes it never prompts and returns (false, nil).
+func ensureSudoAuth(ctx context.Context, gf *globalFlags, title string, items []string) (bool, error) {
+	if os.Geteuid() == 0 {
+		return true, nil
+	}
+	if gf.dryRun || gf.jsonOutput || !tui.IsTTY(os.Stdin) || !tui.IsTTY(os.Stdout) {
+		return false, nil
+	}
+	if macos.HasSudoTicket(ctx) {
+		return true, nil
+	}
+	return tui.RunPasswordPrompt(title, items, func(pw []byte) error {
+		return macos.ValidateSudoPassword(ctx, pw)
+	})
 }
 
 // promptConfirmResult reads a confirmation response. On real TTYs it uses an

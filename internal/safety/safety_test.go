@@ -311,3 +311,117 @@ func TestNonHomeDirectoryRequiresMatchingOwnerTokens(t *testing.T) {
 		t.Fatalf("expected exact 3-char token 'Foo' allowed for 'Foo', got %+v", res6)
 	}
 }
+
+func TestGateSudoExecutionGuardsAndDryRun(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("must run as non-root to test sudo delegation")
+	}
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	trash := filepath.Join(home, ".Trash")
+	sysRoot := filepath.Join(tmp, "sys")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(sysRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	appDir := filepath.Join(sysRoot, "DemoApp.app")
+	if err := os.MkdirAll(filepath.Join(appDir, "Contents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cacheDir := filepath.Join(sysRoot, "DemoApp-Cache")
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	symPath := filepath.Join(sysRoot, "demo-link")
+	if err := os.Symlink(cacheDir, symPath); err != nil {
+		t.Fatal(err)
+	}
+	unownedDir := filepath.Join(sysRoot, "SharedVendor")
+	if err := os.MkdirAll(unownedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var calls [][]string
+	sudoSpy := func(args ...string) error {
+		cp := make([]string, len(args))
+		copy(cp, args)
+		calls = append(calls, cp)
+		return nil
+	}
+
+	// DryRun with AllowSudo=true must NEVER call SudoRunner.
+	dryGate := &Gate{
+		DryRun:         true,
+		HomeDir:        home,
+		TrashDir:       trash,
+		AllowSudo:      true,
+		SudoRunner:     sudoSpy,
+		ProcessChecker: stubProcessChecker{},
+		Now:            time.Now,
+	}
+	resDry := dryGate.Execute(MutationItem{Path: appDir, Mode: ModeTrash, Category: "app", RequiresSudo: true})
+	if resDry.Status != ActionDryRun || len(calls) != 0 {
+		t.Fatalf("dry-run must not invoke sudo: res=%+v calls=%v", resDry, calls)
+	}
+
+	liveGate := &Gate{
+		DryRun:         false,
+		HomeDir:        home,
+		TrashDir:       trash,
+		AllowSudo:      true,
+		SudoRunner:     sudoSpy,
+		ProcessChecker: stubProcessChecker{},
+		Now:            time.Now,
+	}
+
+	// Blocked system path rejected before sudo.
+	resBlocked := liveGate.Execute(MutationItem{Path: "/etc/hosts", Mode: ModeDirect, Category: "file", RequiresSudo: true})
+	if resBlocked.Status != ActionError || len(calls) != 0 {
+		t.Fatalf("blocked path must reject before sudo: res=%+v calls=%v", resBlocked, calls)
+	}
+
+	// Unowned non-home directory rejected before sudo.
+	resUnowned := liveGate.Execute(MutationItem{
+		Path:         unownedDir,
+		Mode:         ModeTrash,
+		Category:     "pkg_file",
+		OwnerTokens:  []string{"DemoApp"},
+		RequiresSudo: true,
+	})
+	if resUnowned.Status != ActionError || len(calls) != 0 {
+		t.Fatalf("unowned non-home dir must reject before sudo: res=%+v calls=%v", resUnowned, calls)
+	}
+
+	// ModeTrash invokes sudo /bin/mv -- <src> <trashDst>.
+	resTrash := liveGate.Execute(MutationItem{Path: appDir, Mode: ModeTrash, Category: "app", RequiresSudo: true})
+	if resTrash.Status != ActionTrashed || len(calls) != 1 {
+		t.Fatalf("expected sudo trash success: res=%+v calls=%v", resTrash, calls)
+	}
+	wantTrashDst := filepath.Join(trash, "DemoApp.app")
+	if resTrash.Destination != wantTrashDst || strings.Join(calls[0], " ") != "/bin/mv -- "+appDir+" "+wantTrashDst {
+		t.Fatalf("unexpected sudo mv args: got=%v dst=%s", calls[0], resTrash.Destination)
+	}
+
+	// ModeDirect dir invokes sudo /bin/rm -rf -- <dir>.
+	calls = nil
+	resDelDir := liveGate.Execute(MutationItem{
+		Path:         cacheDir,
+		Mode:         ModeDirect,
+		Category:     "cache",
+		OwnerTokens:  []string{"DemoApp"},
+		RequiresSudo: true,
+	})
+	if resDelDir.Status != ActionDeleted || len(calls) != 1 || strings.Join(calls[0], " ") != "/bin/rm -rf -- "+cacheDir {
+		t.Fatalf("unexpected sudo rm -rf args: res=%+v calls=%v", resDelDir, calls)
+	}
+
+	// ModeDirect symlink invokes sudo /bin/rm -f -- <link>.
+	calls = nil
+	resDelSym := liveGate.Execute(MutationItem{Path: symPath, Mode: ModeDirect, Category: "cli_symlink", RequiresSudo: true})
+	if resDelSym.Status != ActionDeleted || len(calls) != 1 || strings.Join(calls[0], " ") != "/bin/rm -f -- "+symPath {
+		t.Fatalf("unexpected sudo rm -f args: res=%+v calls=%v", resDelSym, calls)
+	}
+}

@@ -1,6 +1,7 @@
 package safety
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -67,6 +68,7 @@ type MutationItem struct {
 	Reason                string     `json:"reason,omitempty"`
 	RequireProcessStopped string     `json:"require_process_stopped,omitempty"`
 	OwnerTokens           []string   `json:"owner_tokens,omitempty"`
+	RequiresSudo          bool       `json:"requires_sudo,omitempty"`
 }
 
 // MutationResult captures the deterministic result of executing or previewing a MutationItem.
@@ -87,6 +89,8 @@ type Gate struct {
 	HomeDir              string
 	TrashDir             string
 	UseNativeTrash       bool
+	AllowSudo            bool
+	SudoRunner           func(args ...string) error
 	ProcessChecker       ProcessChecker
 	ExtraBlockedPrefixes []string
 	Now                  func() time.Time
@@ -386,8 +390,25 @@ func (g *Gate) Execute(item MutationItem) MutationResult {
 		return res
 	}
 
+	useSudo := item.RequiresSudo && g.AllowSudo && os.Geteuid() != 0
 	switch mode {
 	case ModeDirect:
+		if useSudo {
+			var serr error
+			if isSymlink {
+				serr = g.runSudo("/bin/rm", "-f", "--", clean)
+			} else {
+				serr = g.runSudo("/bin/rm", "-rf", "--", clean)
+			}
+			if serr != nil {
+				res.Status = ActionError
+				res.Message = fmt.Sprintf("sudo direct delete failed: %v", serr)
+				return res
+			}
+			res.Status = ActionDeleted
+			res.Message = "deleted permanently (sudo)"
+			return res
+		}
 		if isSymlink {
 			if err := os.Remove(clean); err != nil {
 				res.Status = ActionError
@@ -406,6 +427,23 @@ func (g *Gate) Execute(item MutationItem) MutationResult {
 		return res
 
 	case ModeTrash:
+		if useSudo {
+			dst, err := g.resolveTrashDestination(clean)
+			if err != nil {
+				res.Status = ActionError
+				res.Message = fmt.Sprintf("move to trash failed: %v", err)
+				return res
+			}
+			if err := g.runSudo("/bin/mv", "--", clean, dst); err != nil {
+				res.Status = ActionError
+				res.Message = fmt.Sprintf("sudo move to trash failed: %v", err)
+				return res
+			}
+			res.Destination = dst
+			res.Status = ActionTrashed
+			res.Message = fmt.Sprintf("moved to trash (sudo): %s", dst)
+			return res
+		}
 		dst, err := g.moveToTrash(clean)
 		if err != nil {
 			res.Status = ActionError
@@ -424,12 +462,26 @@ func (g *Gate) Execute(item MutationItem) MutationResult {
 	}
 }
 
-func (g *Gate) moveToTrash(clean string) (string, error) {
-	if g.UseNativeTrash {
-		if dst, err := trashItemNative(clean); err == nil && dst != "" {
-			return dst, nil
-		}
+func (g *Gate) runSudo(args ...string) error {
+	if g.SudoRunner != nil {
+		return g.SudoRunner(args...)
 	}
+	sudoArgs := make([]string, 0, len(args)+1)
+	sudoArgs = append(sudoArgs, "-n")
+	sudoArgs = append(sudoArgs, args...)
+	cmd := exec.Command("/usr/bin/sudo", sudoArgs...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			return fmt.Errorf("%v: %s", err, msg)
+		}
+		return err
+	}
+	return nil
+}
+
+func (g *Gate) resolveTrashDestination(clean string) (string, error) {
 	if strings.TrimSpace(g.TrashDir) == "" {
 		return "", errors.New("trash directory is not configured")
 	}
@@ -461,7 +513,19 @@ func (g *Gate) moveToTrash(clean string) (string, error) {
 			}
 		}
 	}
+	return dst, nil
+}
 
+func (g *Gate) moveToTrash(clean string) (string, error) {
+	if g.UseNativeTrash {
+		if dst, err := trashItemNative(clean); err == nil && dst != "" {
+			return dst, nil
+		}
+	}
+	dst, err := g.resolveTrashDestination(clean)
+	if err != nil {
+		return "", err
+	}
 	if err := os.Rename(clean, dst); err != nil {
 		return "", err
 	}

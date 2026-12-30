@@ -1032,3 +1032,141 @@ func TestSpaceTreePreservesCursorAndOffsetOnBack(t *testing.T) {
 		t.Fatalf("expected back at root on gamma(2) after sort toggle, got dir=%s cursor=%d path=%s", m.CurrentDir, m.Cursor, m.Entries[m.Cursor].Path)
 	}
 }
+
+func TestPasswordModelMaskRetryCancelAndQuitConfirm(t *testing.T) {
+	items := []string{"/Applications/Demo.app", "pkgutil --forget com.example.demo"}
+	m := NewPasswordModel("需要管理员权限", items, func(pw []byte) error {
+		if string(pw) == "secret" {
+			return nil
+		}
+		return errors.New("bad password")
+	})
+
+	// Typing masks characters with bullets and never leaks plaintext.
+	for _, r := range []string{"s", "e", "c", "r", "e", "t"} {
+		nm, _ := m.Update(key(r))
+		m = nm.(PasswordModel)
+	}
+	v := m.View()
+	if strings.Contains(v, "secret") || !strings.Contains(v, "••••••") {
+		t.Fatalf("expected masked password without plaintext leak, got:\n%s", v)
+	}
+	// Backspace removes one character.
+	nm, _ := m.Update(key("backspace"))
+	m = nm.(PasswordModel)
+	if !strings.Contains(m.View(), "•••••_") || strings.Contains(m.View(), "••••••") {
+		t.Fatalf("expected 5 bullets after backspace, got:\n%s", m.View())
+	}
+
+	// Empty submit shows inline validation error without incrementing attempts.
+	me := NewPasswordModel("t", nil, nil)
+	nm, cmd := me.Update(key("enter"))
+	me = nm.(PasswordModel)
+	if cmd != nil || me.Attempts != 0 || !strings.Contains(me.View(), "请输入密码") {
+		t.Fatalf("expected empty password prompt error, attempts=%d view=%q", me.Attempts, me.View())
+	}
+
+	// Wrong password retries up to MaxAttempts and clears input each time.
+	mw := NewPasswordModel("t", items, func(_ []byte) error {
+		return errors.New("wrong")
+	})
+	for attempt := 1; attempt <= 3; attempt++ {
+		nm, _ = mw.Update(key("x"))
+		mw = nm.(PasswordModel)
+		nm, cmd = mw.Update(key("enter"))
+		mw = nm.(PasswordModel)
+		if cmd == nil || !mw.Validating {
+			t.Fatalf("attempt %d: expected async validation cmd", attempt)
+		}
+		nm, cmd = mw.Update(cmd())
+		mw = nm.(PasswordModel)
+		if mw.Validating {
+			t.Fatalf("attempt %d: expected Validating=false after result", attempt)
+		}
+		if attempt < 3 {
+			if mw.Canceled || mw.Attempts != attempt || !strings.Contains(mw.ErrMsg, "剩余") {
+				t.Fatalf("attempt %d: unexpected state attempts=%d canceled=%v err=%q", attempt, mw.Attempts, mw.Canceled, mw.ErrMsg)
+			}
+		} else {
+			if cmd == nil || !mw.Canceled || mw.Authenticated || mw.Attempts != 3 {
+				t.Fatalf("attempt 3 should cancel: attempts=%d canceled=%v auth=%v", mw.Attempts, mw.Canceled, mw.Authenticated)
+			}
+		}
+	}
+
+	// ErrSudoTicketNotCached shows clear sudoers message.
+	mn := NewPasswordModel("t", items, func(_ []byte) error {
+		return macos.ErrSudoTicketNotCached
+	})
+	nm, _ = mn.Update(key("p"))
+	mn = nm.(PasswordModel)
+	nm, cmd = mn.Update(key("enter"))
+	mn = nm.(PasswordModel)
+	nm, _ = mn.Update(cmd())
+	mn = nm.(PasswordModel)
+	if !strings.Contains(mn.ErrMsg, "timestamp_timeout=0") || mn.Attempts != mn.MaxAttempts {
+		t.Fatalf("expected sudoers non-cache message, got err=%q attempts=%d", mn.ErrMsg, mn.Attempts)
+	}
+
+	// Valid password authenticates and quits.
+	mv := NewPasswordModel("t", items, func(pw []byte) error {
+		if string(pw) != "ok" {
+			return errors.New("bad")
+		}
+		return nil
+	})
+	nm, _ = mv.Update(key("o"))
+	mv = nm.(PasswordModel)
+	nm, _ = mv.Update(key("k"))
+	mv = nm.(PasswordModel)
+	nm, cmd = mv.Update(key("enter"))
+	mv = nm.(PasswordModel)
+	nm, cmd = mv.Update(cmd())
+	mv = nm.(PasswordModel)
+	if cmd == nil || !mv.Authenticated || mv.Canceled || mv.Interrupted {
+		t.Fatalf("expected Authenticated=true, got auth=%v canceled=%v interrupted=%v", mv.Authenticated, mv.Canceled, mv.Interrupted)
+	}
+
+	// Esc and Left cancel cleanly without Interrupted.
+	for _, k := range []string{"esc", "left"} {
+		mc := NewPasswordModel("t", items, nil)
+		nm, _ = mc.Update(key("a"))
+		mc = nm.(PasswordModel)
+		nm, cmd = mc.Update(key(k))
+		mc = nm.(PasswordModel)
+		if cmd == nil || !mc.Canceled || mc.Interrupted || len(mc.input) != 0 {
+			t.Fatalf("key %q should cancel and clear input: canceled=%v interrupted=%v len=%d", k, mc.Canceled, mc.Interrupted, len(mc.input))
+		}
+	}
+
+	// Ctrl+C confirms quit in-place; n/Esc dismisses; y/Enter interrupts.
+	for _, dismiss := range []string{"n", "esc"} {
+		mq := NewPasswordModel("t", items, nil)
+		nm, cmd = mq.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+		mq = nm.(PasswordModel)
+		if cmd != nil || !mq.ConfirmQuit || !strings.Contains(mq.View(), "确认退出？") {
+			t.Fatalf("ctrl+c should show in-place quit confirm")
+		}
+		nm, cmd = mq.Update(key(dismiss))
+		mq = nm.(PasswordModel)
+		if cmd != nil || mq.ConfirmQuit || mq.Canceled {
+			t.Fatalf("dismiss key %q should return to password prompt", dismiss)
+		}
+	}
+	for _, confirm := range []string{"y", "enter"} {
+		mq := NewPasswordModel("t", items, nil)
+		nm, _ = mq.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+		mq = nm.(PasswordModel)
+		nm, cmd = mq.Update(key(confirm))
+		mq = nm.(PasswordModel)
+		if cmd == nil || !mq.Interrupted || !mq.Canceled {
+			t.Fatalf("ctrl+c then %q should interrupt", confirm)
+		}
+	}
+
+	// Non-TTY RunPasswordPrompt fails closed.
+	ok, err := RunPasswordPrompt("t", items, nil)
+	if ok || err == nil {
+		t.Fatalf("expected non-TTY RunPasswordPrompt to fail closed, got ok=%v err=%v", ok, err)
+	}
+}
